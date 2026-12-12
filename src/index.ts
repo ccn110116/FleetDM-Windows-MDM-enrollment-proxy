@@ -12,19 +12,15 @@ export function createApp(fetcher: typeof fetch = fetch) {
       const path = url.pathname.toLowerCase();
 
       if (path === "/healthz" && request.method === "GET") {
-        return Response.json({
-          ok: true,
-          mode: (env.TOKEN_SWAP_MODE || "orbit").toLowerCase(),
-          fleetBaseUrl: env.FLEET_BASE_URL || null,
-        });
+        return Response.json({ ok: true });
       }
 
       let config;
       try {
-        config = loadConfig(env, request.url);
+        config = loadConfig(env);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Worker misconfigured";
-        return Response.json({ error: msg }, { status: 500 });
+        console.error("Worker configuration error", err);
+        return Response.json({ error: "Server configuration error" }, { status: 500 });
       }
 
       switch (path) {

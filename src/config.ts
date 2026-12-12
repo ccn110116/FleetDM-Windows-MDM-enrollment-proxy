@@ -2,6 +2,7 @@ import type { Env, TokenSwapMode, WorkerConfig } from "./types";
 
 const DEFAULT_ALLOWED_APP_RU = "ms-app://windows.immersivecontrolpanel";
 const DEFAULT_PROXY_TOKEN_TTL_SECONDS = 120;
+const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalizeBaseUrl(raw: string, name: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -9,10 +10,13 @@ function normalizeBaseUrl(raw: string, name: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Invalid URL for ${name}: ${raw}`);
+    throw new Error(`Invalid URL for ${name}`);
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported protocol for ${name}: ${parsed.protocol}`);
+    throw new Error(`Unsupported protocol for ${name}`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`Credentials are not allowed in ${name}`);
   }
   return trimmed;
 }
@@ -25,29 +29,31 @@ function parseCsv(raw?: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-export function loadConfig(env: Env, requestUrl?: string): WorkerConfig {
-  if (!env.FLEET_BASE_URL) {
+export function loadConfig(env: Env): WorkerConfig {
+  if (!env.FLEET_BASE_URL?.trim()) {
     throw new Error("Missing required environment variable: FLEET_BASE_URL");
   }
-  if (!env.ENTRA_TENANT_ID) {
+  if (!env.PROXY_BASE_URL?.trim()) {
+    throw new Error("Missing required environment variable: PROXY_BASE_URL");
+  }
+  if (!env.ENTRA_TENANT_ID?.trim()) {
     throw new Error("Missing required environment variable: ENTRA_TENANT_ID");
   }
-  if (!env.ENTRA_CLIENT_ID) {
-    throw new Error("Missing required environment variable: ENTRA_CLIENT_ID");
-  }
-  if (!env.PROXY_HMAC_SECRET || env.PROXY_HMAC_SECRET.length < 16) {
-    throw new Error("Missing or too-short secret: PROXY_HMAC_SECRET (must be >= 16 characters)");
+  const entraTenantId = env.ENTRA_TENANT_ID.trim();
+  if (!GUID_REGEX.test(entraTenantId)) {
+    throw new Error("ENTRA_TENANT_ID must be a valid tenant GUID");
   }
 
-  const rawProxyBase =
-    env.PROXY_BASE_URL?.trim() || (requestUrl ? new URL(requestUrl).origin : "");
-  if (!rawProxyBase) {
-    throw new Error("Missing required environment variable: PROXY_BASE_URL");
+  if (!env.ENTRA_CLIENT_ID?.trim()) {
+    throw new Error("Missing required environment variable: ENTRA_CLIENT_ID");
+  }
+  if (!env.PROXY_HMAC_SECRET || env.PROXY_HMAC_SECRET.length < 32) {
+    throw new Error("Missing or too-short secret: PROXY_HMAC_SECRET (must be >= 32 characters)");
   }
 
   const modeRaw = (env.TOKEN_SWAP_MODE || "orbit").trim().toLowerCase();
   if (modeRaw !== "orbit" && modeRaw !== "entra_jwt") {
-    throw new Error(`Invalid TOKEN_SWAP_MODE "${env.TOKEN_SWAP_MODE}": expected "orbit" or "entra_jwt"`);
+    throw new Error(`Invalid TOKEN_SWAP_MODE: expected "orbit" or "entra_jwt"`);
   }
   const tokenSwapMode: TokenSwapMode = modeRaw;
 
@@ -55,37 +61,47 @@ export function loadConfig(env: Env, requestUrl?: string): WorkerConfig {
     throw new Error("Missing required secret FLEET_ENROLL_SECRET for TOKEN_SWAP_MODE=orbit");
   }
 
-  const ttlParsed = env.PROXY_TOKEN_TTL_SECONDS
-    ? Number.parseInt(env.PROXY_TOKEN_TTL_SECONDS, 10)
-    : DEFAULT_PROXY_TOKEN_TTL_SECONDS;
-  const proxyTokenTtlSeconds =
-    Number.isFinite(ttlParsed) && ttlParsed >= 30 && ttlParsed <= 600
-      ? ttlParsed
-      : DEFAULT_PROXY_TOKEN_TTL_SECONDS;
+  let proxyTokenTtlSeconds = DEFAULT_PROXY_TOKEN_TTL_SECONDS;
+  if (env.PROXY_TOKEN_TTL_SECONDS !== undefined && env.PROXY_TOKEN_TTL_SECONDS.trim() !== "") {
+    const rawTtl = env.PROXY_TOKEN_TTL_SECONDS.trim();
+    if (!/^\d+$/.test(rawTtl)) {
+      throw new Error("PROXY_TOKEN_TTL_SECONDS must be an integer between 30 and 600");
+    }
+    const parsedTtl = Number.parseInt(rawTtl, 10);
+    if (!Number.isFinite(parsedTtl) || parsedTtl < 30 || parsedTtl > 600) {
+      throw new Error("PROXY_TOKEN_TTL_SECONDS must be between 30 and 600 seconds");
+    }
+    proxyTokenTtlSeconds = parsedTtl;
+  }
 
   const allowedAppRu = parseCsv(env.ALLOWED_APP_RU || DEFAULT_ALLOWED_APP_RU);
   if (allowedAppRu.length === 0) {
     throw new Error("ALLOWED_APP_RU allowlist cannot be empty");
   }
 
+  const allowGuestRaw = (env.ALLOW_GUEST_USERS || "false").trim().toLowerCase();
+  const allowGuestUsers = allowGuestRaw === "true" || allowGuestRaw === "1";
+
   return {
     fleetBaseUrl: normalizeBaseUrl(env.FLEET_BASE_URL, "FLEET_BASE_URL"),
-    proxyBaseUrl: normalizeBaseUrl(rawProxyBase, "PROXY_BASE_URL"),
-    entraTenantId: env.ENTRA_TENANT_ID.trim(),
+    proxyBaseUrl: normalizeBaseUrl(env.PROXY_BASE_URL, "PROXY_BASE_URL"),
+    entraTenantId,
     entraClientId: env.ENTRA_CLIENT_ID.trim(),
     entraClientSecret: env.ENTRA_CLIENT_SECRET?.trim() || undefined,
     proxyHmacSecret: env.PROXY_HMAC_SECRET,
     fleetEnrollSecret: env.FLEET_ENROLL_SECRET?.trim() || undefined,
+    fleetApiToken: env.FLEET_API_TOKEN?.trim() || undefined,
     allowedAppRu,
     allowedEmailDomains: parseCsv(env.ALLOWED_EMAIL_DOMAINS).map((d) => d.toLowerCase()),
+    allowGuestUsers,
     proxyTokenTtlSeconds,
     tokenSwapMode,
   };
 }
 
 /**
- * Validates `app_ru` / `appru` strictly against the allowlist to prevent open redirects
- * and proxy token leakage to untrusted destinations.
+ * Validates `app_ru` / `appru` strictly against the allowlist to prevent open redirects,
+ * credentialed URLs, and proxy token leakage to untrusted destinations.
  */
 export function isAllowedAppRu(candidate: string, allowlist: string[]): boolean {
   const trimmed = candidate.trim();
@@ -98,6 +114,10 @@ export function isAllowedAppRu(candidate: string, allowlist: string[]): boolean 
     return false;
   }
 
+  if (candidateUrl.username !== "" || candidateUrl.password !== "") {
+    return false;
+  }
+
   const normalizedCandidate = `${candidateUrl.protocol.toLowerCase()}//${candidateUrl.host.toLowerCase()}${candidateUrl.pathname.replace(/\/+$/, "")}`;
 
   for (const entry of allowlist) {
@@ -107,8 +127,10 @@ export function isAllowedAppRu(candidate: string, allowlist: string[]): boolean 
     } catch {
       continue;
     }
+    if (allowedUrl.username !== "" || allowedUrl.password !== "") {
+      continue;
+    }
     const normalizedAllowed = `${allowedUrl.protocol.toLowerCase()}//${allowedUrl.host.toLowerCase()}${allowedUrl.pathname.replace(/\/+$/, "")}`;
-    // Exact match on scheme + host + path, and reject unexpected query/hash unless explicitly configured
     if (
       normalizedCandidate === normalizedAllowed &&
       candidateUrl.search === allowedUrl.search &&

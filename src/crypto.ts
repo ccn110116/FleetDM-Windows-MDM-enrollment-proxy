@@ -1,9 +1,11 @@
+import { AuthError } from "./errors";
 import type { ProxyTokenPayload, VerifiedEntraClaims } from "./types";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLOCK_SKEW_SECONDS = 60;
 
 export function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -49,10 +51,16 @@ export async function sha256Base64Url(input: string): Promise<string> {
   return toBase64Url(new Uint8Array(digest));
 }
 
+export async function sha256Base64(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
+  return bytesToBase64(new Uint8Array(digest));
+}
+
 async function importHmacKey(secret: string): Promise<CryptoKey> {
+  const keyMaterial = await crypto.subtle.digest("SHA-256", encoder.encode(`proxy-hmac:${secret}`));
   return crypto.subtle.importKey(
     "raw",
-    encoder.encode(secret),
+    keyMaterial,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
@@ -75,29 +83,85 @@ export async function signToken<T extends object>(payload: T, secret: string): P
   return `${signingInput}.${toBase64Url(new Uint8Array(signature))}`;
 }
 
-export async function verifyToken<T extends { exp: number }>(
+export async function verifyToken<T extends { exp: number; iat?: number }>(
   token: string,
   secret: string,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<T> {
   const parts = token.trim().split(".");
   if (parts.length !== 3 || parts[0] !== "v1") {
-    throw new Error("Invalid signed token format");
+    throw new AuthError("Invalid signed token format", "Invalid authentication token");
   }
   const [, encodedPayload, encodedSig] = parts;
   const signingInput = `v1.${encodedPayload}`;
   const key = await importHmacKey(secret);
-  const sigBytes = fromBase64Url(encodedSig);
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(signingInput));
-  if (!valid) {
-    throw new Error("Invalid token signature");
+
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = fromBase64Url(encodedSig);
+  } catch {
+    throw new AuthError("Malformed token signature encoding", "Invalid authentication token");
   }
 
-  const parsed = JSON.parse(decoder.decode(fromBase64Url(encodedPayload))) as T;
-  if (typeof parsed.exp !== "number" || nowSec > parsed.exp) {
-    throw new Error("Token has expired");
+  const valid = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(signingInput));
+  if (!valid) {
+    throw new AuthError("Invalid token signature", "Invalid authentication token");
+  }
+
+  let parsed: T;
+  try {
+    parsed = JSON.parse(decoder.decode(fromBase64Url(encodedPayload))) as T;
+  } catch {
+    throw new AuthError("Malformed token payload", "Invalid authentication token");
+  }
+
+  if (!Number.isFinite(parsed.exp) || nowSec > parsed.exp) {
+    throw new AuthError("Token has expired", "Authentication token has expired");
+  }
+  if (parsed.iat !== undefined && (!Number.isFinite(parsed.iat) || parsed.iat > nowSec + CLOCK_SKEW_SECONDS)) {
+    throw new AuthError("Token issued-at timestamp is invalid", "Invalid authentication token");
   }
   return parsed;
+}
+
+/**
+ * Encrypts and authenticates a token payload (AES-256-GCM + outer HMAC) so sensitive
+ * fields like PKCE `code_verifier` are never exposed in URL query parameters.
+ */
+export async function sealAndSignToken<T extends { exp: number; iat?: number }>(
+  payload: T,
+  secret: string,
+): Promise<string> {
+  const sealed = await sealString(JSON.stringify(payload), secret);
+  return signToken({ v: 1, iat: payload.iat, exp: payload.exp, d: sealed }, secret);
+}
+
+export async function verifyAndUnsealToken<T extends { exp: number; iat?: number }>(
+  token: string,
+  secret: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<T> {
+  const outer = await verifyToken<{ v: number; iat?: number; exp: number; d?: string }>(
+    token,
+    secret,
+    nowSec,
+  );
+  if (outer.v !== 1 || typeof outer.d !== "string") {
+    throw new AuthError("Invalid sealed token envelope", "Invalid authentication state");
+  }
+  let inner: T;
+  try {
+    inner = JSON.parse(await unsealString(outer.d, secret)) as T;
+  } catch {
+    throw new AuthError("Failed to decrypt sealed token payload", "Invalid authentication state");
+  }
+  if (!Number.isFinite(inner.exp) || nowSec > inner.exp) {
+    throw new AuthError("Sealed token has expired", "Authentication state has expired");
+  }
+  if (inner.iat !== undefined && (!Number.isFinite(inner.iat) || inner.iat > nowSec + CLOCK_SKEW_SECONDS)) {
+    throw new AuthError("Sealed token iat is invalid", "Invalid authentication state");
+  }
+  return inner;
 }
 
 /**
@@ -112,7 +176,11 @@ export async function verifyProxyTokenFromSoap(
 ): Promise<ProxyTokenPayload> {
   const trimmed = rawTokenText.trim();
   if (!trimmed) {
-    throw new Error("Empty BinarySecurityToken");
+    throw new AuthError(
+      "Empty BinarySecurityToken",
+      "Missing BinarySecurityToken",
+      "a:InvalidSecurity",
+    );
   }
 
   let candidate = trimmed;
@@ -120,13 +188,17 @@ export async function verifyProxyTokenFromSoap(
     try {
       candidate = decoder.decode(base64ToBytes(trimmed)).trim();
     } catch {
-      throw new Error("Malformed BinarySecurityToken encoding");
+      throw new AuthError(
+        "Malformed BinarySecurityToken encoding",
+        "Malformed BinarySecurityToken",
+        "a:InvalidSecurity",
+      );
     }
   }
 
   const payload = await verifyToken<ProxyTokenPayload>(candidate, secret, nowSec);
   if (payload.v !== 1 || !payload.upn || !payload.sub) {
-    throw new Error("Invalid proxy token claims");
+    throw new AuthError("Invalid proxy token claims", "Invalid authentication token");
   }
   return payload;
 }
@@ -157,6 +229,7 @@ export async function unsealString(sealed: string, secret: string): Promise<stri
 interface JwkKey extends JsonWebKey {
   kid?: string;
   use?: string;
+  alg?: string;
   kty: string;
 }
 
@@ -211,7 +284,7 @@ function getRsaHashForAlg(alg: string): "SHA-256" | "SHA-384" | "SHA-512" {
     case "RS512":
       return "SHA-512";
     default:
-      throw new Error(`Unsupported JWT signing algorithm: ${alg}`);
+      throw new AuthError(`Unsupported JWT signing algorithm: ${alg}`);
   }
 }
 
@@ -221,16 +294,21 @@ export async function verifyEntraIdToken(
     tenantId: string;
     clientId: string;
     expectedNonce: string;
+    allowGuestUsers?: boolean;
     fetcher?: typeof fetch;
     nowSec?: number;
   },
 ): Promise<VerifiedEntraClaims> {
+  if (!GUID_REGEX.test(opts.tenantId)) {
+    throw new Error("Configured ENTRA_TENANT_ID must be a valid tenant GUID");
+  }
+
   const fetcher = opts.fetcher ?? fetch;
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
 
   const parts = idToken.split(".");
   if (parts.length !== 3) {
-    throw new Error("Invalid JWT format for id_token");
+    throw new AuthError("Invalid JWT format for id_token");
   }
   const [headerB64, payloadB64, sigB64] = parts;
 
@@ -240,18 +318,24 @@ export async function verifyEntraIdToken(
     typ?: string;
   };
   if (!header.alg || !header.kid) {
-    throw new Error("id_token header missing alg or kid");
+    throw new AuthError("id_token header missing alg or kid");
   }
   const hashAlg = getRsaHashForAlg(header.alg);
 
+  const matchesJwk = (k: JwkKey): boolean =>
+    k.kid === header.kid &&
+    k.kty === "RSA" &&
+    (!k.use || k.use === "sig") &&
+    (!k.alg || k.alg === header.alg);
+
   let keys = await fetchJwks(opts.tenantId, fetcher, false);
-  let matchingKey = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+  let matchingKey = keys.find(matchesJwk);
   if (!matchingKey) {
     keys = await fetchJwks(opts.tenantId, fetcher, true);
-    matchingKey = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+    matchingKey = keys.find(matchesJwk);
   }
   if (!matchingKey) {
-    throw new Error(`No matching RSA signing key found in Entra JWKS for kid=${header.kid}`);
+    throw new AuthError(`No matching RSA signing key found in Entra JWKS for kid=${header.kid}`);
   }
 
   const cryptoKey = await crypto.subtle.importKey(
@@ -269,7 +353,7 @@ export async function verifyEntraIdToken(
     encoder.encode(`${headerB64}.${payloadB64}`),
   );
   if (!valid) {
-    throw new Error("Entra id_token signature verification failed");
+    throw new AuthError("Entra id_token signature verification failed");
   }
 
   const rawClaims = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as {
@@ -278,6 +362,7 @@ export async function verifyEntraIdToken(
     preferred_username?: string;
     email?: string;
     unique_name?: string;
+    acct?: number;
     tid?: string;
     oid?: string;
     nonce?: string;
@@ -285,14 +370,17 @@ export async function verifyEntraIdToken(
     iss?: string;
     exp?: number;
     nbf?: number;
+    iat?: number;
   };
 
-  const clockSkewSec = 60;
-  if (typeof rawClaims.exp !== "number" || nowSec > rawClaims.exp + clockSkewSec) {
-    throw new Error("Entra id_token is expired");
+  if (!Number.isFinite(rawClaims.exp) || nowSec > rawClaims.exp! + CLOCK_SKEW_SECONDS) {
+    throw new AuthError("Entra id_token is expired");
   }
-  if (typeof rawClaims.nbf === "number" && nowSec + clockSkewSec < rawClaims.nbf) {
-    throw new Error("Entra id_token is not yet valid");
+  if (rawClaims.nbf !== undefined && (!Number.isFinite(rawClaims.nbf) || nowSec + CLOCK_SKEW_SECONDS < rawClaims.nbf)) {
+    throw new AuthError("Entra id_token is not yet valid");
+  }
+  if (rawClaims.iat !== undefined && (!Number.isFinite(rawClaims.iat) || rawClaims.iat > nowSec + CLOCK_SKEW_SECONDS)) {
+    throw new AuthError("Entra id_token iat is invalid");
   }
 
   const audiences = Array.isArray(rawClaims.aud)
@@ -301,27 +389,34 @@ export async function verifyEntraIdToken(
       ? [rawClaims.aud]
       : [];
   if (!audiences.includes(opts.clientId)) {
-    throw new Error("Entra id_token audience mismatch");
+    throw new AuthError("Entra id_token audience mismatch");
   }
 
   if (!rawClaims.nonce || rawClaims.nonce !== opts.expectedNonce) {
-    throw new Error("Entra id_token nonce mismatch");
+    throw new AuthError("Entra id_token nonce mismatch");
   }
 
-  if (!rawClaims.tid) {
-    throw new Error("Entra id_token missing tid claim");
-  }
-  if (GUID_REGEX.test(opts.tenantId) && rawClaims.tid.toLowerCase() !== opts.tenantId.toLowerCase()) {
-    throw new Error("Entra id_token tenant mismatch");
+  if (!rawClaims.tid || rawClaims.tid.toLowerCase() !== opts.tenantId.toLowerCase()) {
+    throw new AuthError("Entra id_token tenant mismatch");
   }
 
-  const expectedIss = `https://login.microsoftonline.com/${rawClaims.tid}/v2.0`;
-  if (rawClaims.iss !== expectedIss) {
-    throw new Error(`Entra id_token issuer mismatch: got ${rawClaims.iss}`);
+  const expectedIss = `https://login.microsoftonline.com/${opts.tenantId.toLowerCase()}/v2.0`;
+  if (!rawClaims.iss || rawClaims.iss.toLowerCase() !== expectedIss) {
+    throw new AuthError(`Entra id_token issuer mismatch: got ${rawClaims.iss}`);
   }
 
   if (!rawClaims.sub) {
-    throw new Error("Entra id_token missing sub claim");
+    throw new AuthError("Entra id_token missing sub claim");
+  }
+
+  if (!opts.allowGuestUsers) {
+    if (rawClaims.acct === 1) {
+      throw new AuthError("Entra guest accounts are not permitted", "Guest accounts are not permitted");
+    }
+    const guestCandidates = [rawClaims.upn, rawClaims.preferred_username, rawClaims.unique_name];
+    if (guestCandidates.some((v) => typeof v === "string" && v.toLowerCase().includes("#ext#"))) {
+      throw new AuthError("Entra guest (#EXT#) accounts are not permitted", "Guest accounts are not permitted");
+    }
   }
 
   const upn =
@@ -339,7 +434,7 @@ export async function verifyEntraIdToken(
     nonce: rawClaims.nonce,
     aud: rawClaims.aud!,
     iss: rawClaims.iss,
-    exp: rawClaims.exp,
+    exp: rawClaims.exp!,
     nbf: rawClaims.nbf,
   };
 }
@@ -355,7 +450,6 @@ export async function deriveHardwareUuid(hwDevId: string): Promise<string> {
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", encoder.encode(`fleet-hwdevid:${cleaned}`)),
   );
-  // Set RFC 4122 version 4 and variant bits for deterministic valid UUID formatting
   digest[6] = (digest[6] & 0x0f) | 0x40;
   digest[8] = (digest[8] & 0x3f) | 0x80;
 

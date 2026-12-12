@@ -1,15 +1,18 @@
 import { isAllowedAppRu, isAllowedEmailDomain } from "../config";
 import {
   randomTokenString,
+  sealAndSignToken,
   sealString,
+  sha256Base64,
   sha256Base64Url,
   signToken,
+  verifyAndUnsealToken,
   verifyEntraIdToken,
-  verifyToken,
 } from "../crypto";
 import type { OidcStatePayload, ProxyTokenPayload, WorkerConfig } from "../types";
 
 const STATE_TTL_SECONDS = 300;
+const AUTO_SUBMIT_SCRIPT = "document.forms[0].submit();";
 
 function escapeHtml(value: string): string {
   return value
@@ -45,7 +48,10 @@ function htmlErrorResponse(status: number, title: string, detail: string): Respo
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      Pragma: "no-cache",
+      "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
     },
   });
 }
@@ -65,7 +71,7 @@ export async function handleAuthStart(
     return htmlErrorResponse(
       400,
       "Invalid redirect target",
-      "The requested app_ru callback URI is missing or not in the allowlist.",
+      "The requested callback URI is missing or not permitted.",
     );
   }
 
@@ -96,7 +102,7 @@ export async function handleAuthStart(
     iat: nowSec,
     exp: nowSec + STATE_TTL_SECONDS,
   };
-  const signedState = await signToken(statePayload, config.proxyHmacSecret);
+  const encryptedState = await sealAndSignToken(statePayload, config.proxyHmacSecret);
 
   const authorizeUrl = new URL(
     `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/authorize`,
@@ -106,7 +112,7 @@ export async function handleAuthStart(
   authorizeUrl.searchParams.set("redirect_uri", `${config.proxyBaseUrl}/auth/callback`);
   authorizeUrl.searchParams.set("response_mode", "query");
   authorizeUrl.searchParams.set("scope", "openid profile email");
-  authorizeUrl.searchParams.set("state", signedState);
+  authorizeUrl.searchParams.set("state", encryptedState);
   authorizeUrl.searchParams.set("nonce", nonce);
   authorizeUrl.searchParams.set("code_challenge", codeChallenge);
   authorizeUrl.searchParams.set("code_challenge_method", "S256");
@@ -129,8 +135,15 @@ export async function handleAuthCallback(
   const url = new URL(request.url);
   const oauthError = url.searchParams.get("error");
   if (oauthError) {
-    const desc = url.searchParams.get("error_description") || oauthError;
-    return htmlErrorResponse(401, "Sign-in failed", desc);
+    console.error("Entra OIDC error callback", {
+      error: oauthError,
+      description: url.searchParams.get("error_description"),
+    });
+    return htmlErrorResponse(
+      401,
+      "Sign-in failed",
+      "Authentication was cancelled or denied by the identity provider.",
+    );
   }
 
   const code = url.searchParams.get("code")?.trim();
@@ -141,14 +154,18 @@ export async function handleAuthCallback(
 
   let statePayload: OidcStatePayload;
   try {
-    statePayload = await verifyToken<OidcStatePayload>(stateParam, config.proxyHmacSecret);
+    statePayload = await verifyAndUnsealToken<OidcStatePayload>(stateParam, config.proxyHmacSecret);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Invalid state token";
-    return htmlErrorResponse(400, "Invalid or expired login state", msg);
+    console.error("Invalid OIDC state in callback", err);
+    return htmlErrorResponse(
+      400,
+      "Invalid or expired login state",
+      "Please restart device enrollment from Windows Settings.",
+    );
   }
 
   if (!isAllowedAppRu(statePayload.app_ru, config.allowedAppRu)) {
-    return htmlErrorResponse(400, "Invalid redirect target", "Disallowed app_ru in state.");
+    return htmlErrorResponse(400, "Invalid redirect target", "Disallowed callback target.");
   }
 
   const tokenEndpoint = `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/token`;
@@ -170,10 +187,14 @@ export async function handleAuthCallback(
 
   if (!tokenResp.ok) {
     const detail = await tokenResp.text();
+    console.error("Entra token exchange failed", {
+      status: tokenResp.status,
+      detail: detail.slice(0, 500),
+    });
     return htmlErrorResponse(
       502,
-      "Entra ID token exchange failed",
-      `Upstream returned HTTP ${tokenResp.status}: ${detail.slice(0, 300)}`,
+      "Sign-in failed",
+      "Failed to exchange authorization code with Microsoft Entra ID.",
     );
   }
 
@@ -183,10 +204,14 @@ export async function handleAuthCallback(
     error_description?: string;
   };
   if (!tokenJson.id_token) {
+    console.error("Entra token response missing id_token", {
+      error: tokenJson.error,
+      description: tokenJson.error_description,
+    });
     return htmlErrorResponse(
       502,
-      "Entra ID token missing",
-      tokenJson.error_description || tokenJson.error || "No id_token returned by Entra ID.",
+      "Sign-in failed",
+      "Identity provider did not return an ID token.",
     );
   }
 
@@ -196,18 +221,23 @@ export async function handleAuthCallback(
       tenantId: config.entraTenantId,
       clientId: config.entraClientId,
       expectedNonce: statePayload.nonce,
+      allowGuestUsers: config.allowGuestUsers,
       fetcher,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Failed to verify id_token";
-    return htmlErrorResponse(401, "Identity token verification failed", msg);
+    console.error("Entra id_token verification failed", err);
+    return htmlErrorResponse(
+      401,
+      "Identity token verification failed",
+      "Your sign-in token could not be verified.",
+    );
   }
 
   if (!isAllowedEmailDomain(claims.upn, config.allowedEmailDomains)) {
     return htmlErrorResponse(
       403,
       "Unauthorized user domain",
-      `Account ${claims.upn} is not in an allowed domain.`,
+      "Your account domain is not permitted for device enrollment.",
     );
   }
 
@@ -228,6 +258,7 @@ export async function handleAuthCallback(
   }
 
   const proxyToken = await signToken(proxyPayload, config.proxyHmacSecret);
+  const scriptHash = await sha256Base64(AUTO_SUBMIT_SCRIPT);
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -243,9 +274,7 @@ export async function handleAuthCallback(
       <button type="submit">Continue to Windows Settings</button>
     </noscript>
   </form>
-  <script>
-    document.forms[0].submit();
-  </script>
+  <script>${AUTO_SUBMIT_SCRIPT}</script>
 </body>
 </html>`;
 
@@ -255,7 +284,9 @@ export async function handleAuthCallback(
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       Pragma: "no-cache",
+      "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'`,
     },
   });
 }

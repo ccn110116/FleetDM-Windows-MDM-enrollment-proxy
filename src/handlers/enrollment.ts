@@ -1,11 +1,25 @@
 import { bytesToBase64, unsealString, verifyProxyTokenFromSoap } from "../crypto";
-import { forwardSoapToFleet, mintFleetProgrammaticBinaryToken } from "../fleet";
+import {
+  AuthError,
+  BadRequestError,
+  PayloadTooLargeError,
+  type SoapFaultSubcode,
+  UpstreamError,
+} from "../errors";
+import {
+  deleteFleetHostByUuid,
+  forwardSoapToFleet,
+  isFleetMdmConflictFault,
+  mintFleetProgrammaticBinaryToken,
+} from "../fleet";
 import type { WorkerConfig } from "../types";
 import {
   BINARY_SECURITY_AZURE_ENROLL,
   BINARY_SECURITY_DEVICE_ENROLL,
   buildSoapFaultXml,
+  MAX_ENROLLMENT_BODY_BYTES,
   parseEnrollmentRequest,
+  readLimitedSoapBody,
   replaceHeaderBinarySecurityToken,
   SOAP_CONTENT_TYPE,
 } from "../xml";
@@ -23,22 +37,18 @@ export async function handleEnrollment(
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  const rawBody = await request.text();
   let messageId = "invalid_message_id";
 
   try {
+    const rawBody = await readLimitedSoapBody(request, MAX_ENROLLMENT_BODY_BYTES);
     const parsed = parseEnrollmentRequest(rawBody);
     messageId = parsed.messageId;
 
     if (!parsed.headerToken) {
-      return new Response(
-        buildSoapFaultXml({
-          relatesTo: messageId,
-          action: ENROLL_FAULT_ACTION,
-          subcode: "a:invalidsecurity",
-          reason: "Missing wsse:BinarySecurityToken in SOAP header",
-        }),
-        { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      throw new AuthError(
+        "Missing wsse:BinarySecurityToken in Enrollment SOAP header",
+        "Missing BinarySecurityToken in SOAP header",
+        "a:InvalidSecurity",
       );
     }
 
@@ -49,26 +59,39 @@ export async function handleEnrollment(
 
     let fleetBinaryToken: string;
     let fleetValueType: string;
+    let mintedHardwareUuid: string | null = null;
 
     if (config.tokenSwapMode === "entra_jwt") {
       if (!proxyClaims.enc_id_token) {
-        throw new Error("Proxy token missing sealed Entra ID token");
+        throw new AuthError("Proxy token missing sealed Entra ID token", "Invalid authentication token");
       }
       const idToken = await unsealString(proxyClaims.enc_id_token, config.proxyHmacSecret);
       fleetBinaryToken = bytesToBase64(encoder.encode(idToken));
       fleetValueType = BINARY_SECURITY_AZURE_ENROLL;
+      console.log("Enrollment.svc forwarding Entra JWT", {
+        upn: proxyClaims.upn,
+        tid: proxyClaims.tid,
+        oid: proxyClaims.oid,
+        deviceId: parsed.contextItems.DeviceID || "",
+      });
     } else {
-      fleetBinaryToken = await mintFleetProgrammaticBinaryToken(
-        config,
-        {
-          hwDevId: parsed.contextItems.HWDevID || "",
-          deviceId: parsed.contextItems.DeviceID || "",
-          deviceName: parsed.contextItems.DeviceName || "",
-          osVersion: parsed.contextItems.OSVersion || "",
-        },
-        fetcher,
-      );
+      const deviceCtx = {
+        hwDevId: parsed.contextItems.HWDevID || "",
+        deviceId: parsed.contextItems.DeviceID || "",
+        deviceName: parsed.contextItems.DeviceName || "",
+        osVersion: parsed.contextItems.OSVersion || "",
+      };
+      const minted = await mintFleetProgrammaticBinaryToken(config, deviceCtx, fetcher);
+      fleetBinaryToken = minted.binaryToken;
       fleetValueType = BINARY_SECURITY_DEVICE_ENROLL;
+      mintedHardwareUuid = minted.hardwareUuid;
+      console.log("Enrollment.svc minted Orbit MDM token", {
+        upn: proxyClaims.upn,
+        tid: proxyClaims.tid,
+        oid: proxyClaims.oid,
+        hardwareUuid: minted.hardwareUuid,
+        hostname: minted.hostname,
+      });
     }
 
     const updatedSoap = replaceHeaderBinarySecurityToken(
@@ -77,20 +100,70 @@ export async function handleEnrollment(
       fleetValueType,
     );
 
-    return await forwardSoapToFleet(
+    const fleetResp = await forwardSoapToFleet(
       `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
       updatedSoap,
       request.headers,
       fetcher,
     );
+
+    if (
+      config.tokenSwapMode === "orbit" &&
+      config.fleetApiToken &&
+      mintedHardwareUuid
+    ) {
+      const fleetRespBody = await fleetResp.text();
+      if (isFleetMdmConflictFault(fleetRespBody)) {
+        const deleted = await deleteFleetHostByUuid(config, mintedHardwareUuid, fetcher);
+        if (deleted) {
+          console.log("Enrollment.svc deleted stale Fleet host and retrying enrollment", {
+            upn: proxyClaims.upn,
+            hardwareUuid: mintedHardwareUuid,
+          });
+          const reminted = await mintFleetProgrammaticBinaryToken(
+            config,
+            {
+              hwDevId: parsed.contextItems.HWDevID || "",
+              deviceId: parsed.contextItems.DeviceID || "",
+              deviceName: parsed.contextItems.DeviceName || "",
+              osVersion: parsed.contextItems.OSVersion || "",
+            },
+            fetcher,
+          );
+          const retriedSoap = replaceHeaderBinarySecurityToken(
+            rawBody,
+            reminted.binaryToken,
+            BINARY_SECURITY_DEVICE_ENROLL,
+          );
+          return await forwardSoapToFleet(
+            `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
+            retriedSoap,
+            request.headers,
+            fetcher,
+          );
+        }
+      }
+      return new Response(fleetRespBody, {
+        status: fleetResp.status,
+        headers: fleetResp.headers,
+      });
+    }
+
+    return fleetResp;
   } catch (err) {
-    const reason = err instanceof Error ? err.message : "Enrollment request failed";
-    const subcode =
-      reason.includes("signature") || reason.includes("expired") || reason.includes("BinarySecurityToken")
-        ? "s:authentication"
-        : reason.includes("Fleet")
-          ? "s:enrollmentserver"
-          : "s:messageformat";
+    if (err instanceof PayloadTooLargeError) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    console.error("Enrollment.svc error", err);
+    let subcode: SoapFaultSubcode = "s:MessageFormat";
+    let reason = "Enrollment request failed";
+    if (err instanceof AuthError || err instanceof BadRequestError) {
+      subcode = err.subcode;
+      reason = err.publicMessage;
+    } else if (err instanceof UpstreamError) {
+      subcode = "s:EnrollmentServer";
+      reason = err.publicMessage;
+    }
     return new Response(
       buildSoapFaultXml({
         relatesTo: messageId,

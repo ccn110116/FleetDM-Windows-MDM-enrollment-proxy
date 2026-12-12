@@ -1,10 +1,13 @@
 import { isAllowedEmailDomain } from "../config";
+import { BadRequestError, PayloadTooLargeError } from "../errors";
 import type { WorkerConfig } from "../types";
 import {
   buildDiscoveryResponseXml,
   buildSoapFaultXml,
   isEnrollmentVersionAtLeast,
+  MAX_DISCOVERY_BODY_BYTES,
   parseDiscoveryRequest,
+  readLimitedSoapBody,
   SOAP_CONTENT_TYPE,
 } from "../xml";
 
@@ -26,22 +29,17 @@ export async function handleDiscovery(
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  const rawBody = await request.text();
   let messageId = "invalid_message_id";
 
   try {
+    const rawBody = await readLimitedSoapBody(request, MAX_DISCOVERY_BODY_BYTES);
     const reqData = parseDiscoveryRequest(rawBody);
     messageId = reqData.messageId;
 
     if (!isEnrollmentVersionAtLeast(reqData.requestVersion, "4.0")) {
-      return new Response(
-        buildSoapFaultXml({
-          relatesTo: messageId,
-          action: DISCOVERY_FAULT_ACTION,
-          subcode: "s:messageformat",
-          reason: `Unsupported RequestVersion: ${reqData.requestVersion || "missing"}`,
-        }),
-        { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      throw new BadRequestError(
+        `Unsupported RequestVersion: ${reqData.requestVersion || "missing"}`,
+        "Unsupported enrollment protocol version",
       );
     }
 
@@ -50,14 +48,10 @@ export async function handleDiscovery(
       reqData.emailAddress &&
       !isAllowedEmailDomain(reqData.emailAddress, config.allowedEmailDomains)
     ) {
-      return new Response(
-        buildSoapFaultXml({
-          relatesTo: messageId,
-          action: DISCOVERY_FAULT_ACTION,
-          subcode: "s:authorization",
-          reason: "Email domain is not authorized for MDM enrollment",
-        }),
-        { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      throw new BadRequestError(
+        `Disallowed email domain in Discovery: ${reqData.emailAddress}`,
+        "Email domain is not authorized for MDM enrollment",
+        "s:Authorization",
       );
     }
 
@@ -70,12 +64,17 @@ export async function handleDiscovery(
       headers: { "Content-Type": SOAP_CONTENT_TYPE },
     });
   } catch (err) {
-    const reason = err instanceof Error ? err.message : "Invalid Discovery SOAP request";
+    if (err instanceof PayloadTooLargeError) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    console.error("Discovery.svc error", err);
+    const subcode = err instanceof BadRequestError ? err.subcode : "s:MessageFormat";
+    const reason = err instanceof BadRequestError ? err.publicMessage : "Invalid Discovery SOAP request";
     return new Response(
       buildSoapFaultXml({
         relatesTo: messageId,
         action: DISCOVERY_FAULT_ACTION,
-        subcode: "s:messageformat",
+        subcode,
         reason,
       }),
       { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },

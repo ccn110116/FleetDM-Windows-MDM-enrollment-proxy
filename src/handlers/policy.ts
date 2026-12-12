@@ -1,11 +1,14 @@
 import { bytesToBase64, unsealString, verifyProxyTokenFromSoap } from "../crypto";
+import { AuthError, BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "../errors";
 import { forwardSoapToFleet } from "../fleet";
 import type { WorkerConfig } from "../types";
 import {
   BINARY_SECURITY_AZURE_ENROLL,
   buildGetPoliciesResponseXml,
   buildSoapFaultXml,
+  MAX_POLICY_BODY_BYTES,
   parsePolicyRequest,
+  readLimitedSoapBody,
   replaceHeaderBinarySecurityToken,
   SOAP_CONTENT_TYPE,
 } from "../xml";
@@ -23,22 +26,18 @@ export async function handlePolicy(
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  const rawBody = await request.text();
   let messageId = "invalid_message_id";
 
   try {
+    const rawBody = await readLimitedSoapBody(request, MAX_POLICY_BODY_BYTES);
     const parsed = parsePolicyRequest(rawBody);
     messageId = parsed.messageId;
 
     if (!parsed.headerToken) {
-      return new Response(
-        buildSoapFaultXml({
-          relatesTo: messageId,
-          action: POLICY_FAULT_ACTION,
-          subcode: "a:invalidsecurity",
-          reason: "Missing wsse:BinarySecurityToken in SOAP header",
-        }),
-        { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      throw new AuthError(
+        "Missing wsse:BinarySecurityToken in Policy SOAP header",
+        "Missing BinarySecurityToken in SOAP header",
+        "a:InvalidSecurity",
       );
     }
 
@@ -49,7 +48,7 @@ export async function handlePolicy(
 
     if (config.tokenSwapMode === "entra_jwt") {
       if (!proxyClaims.enc_id_token) {
-        throw new Error("Proxy token missing sealed Entra ID token");
+        throw new AuthError("Proxy token missing sealed Entra ID token", "Invalid authentication token");
       }
       const idToken = await unsealString(proxyClaims.enc_id_token, config.proxyHmacSecret);
       const b64Jwt = bytesToBase64(encoder.encode(idToken));
@@ -74,11 +73,16 @@ export async function handlePolicy(
       headers: { "Content-Type": SOAP_CONTENT_TYPE },
     });
   } catch (err) {
-    const reason = err instanceof Error ? err.message : "Policy request failed";
-    const subcode =
-      reason.includes("signature") || reason.includes("expired") || reason.includes("BinarySecurityToken")
-        ? "s:authentication"
-        : "s:messageformat";
+    if (err instanceof PayloadTooLargeError) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    console.error("Policy.svc error", err);
+    let subcode: SoapFaultSubcode = "s:MessageFormat";
+    let reason = "Invalid Policy SOAP request";
+    if (err instanceof AuthError || err instanceof BadRequestError) {
+      subcode = err.subcode;
+      reason = err.publicMessage;
+    }
     return new Response(
       buildSoapFaultXml({
         relatesTo: messageId,

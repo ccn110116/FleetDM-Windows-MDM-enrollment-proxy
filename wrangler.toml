@@ -17,9 +17,11 @@ ENTRA_TENANT_ID = "REPLACE_WITH_ENTRA_TENANT_ID"
 ENTRA_CLIENT_ID = "REPLACE_WITH_ENTRA_CLIENT_ID"
 # Comma-separated allowlist for /auth -> /auth/callback form POST target
 ALLOWED_APP_RU = "ms-app://windows.immersivecontrolpanel"
-# Optional comma-separated allowlist of allowed UPN/email domains (leave empty to allow any user in tenant)
+# Optional comma-separated allowlist of allowed UPN/email domains (strongly recommended in production)
 ALLOWED_EMAIL_DOMAINS = ""
-# Short-lived proxy token TTL in seconds
+# Set to "true" only if B2B guest (#EXT#) accounts should be permitted to enroll devices
+ALLOW_GUEST_USERS = "false"
+# Short-lived proxy token TTL in seconds (integer between 30 and 600)
 PROXY_TOKEN_TTL_SECONDS = "120"
 # Token swap mode for Fleet:
 # - "orbit" (default): Uses FLEET_ENROLL_SECRET via /api/fleet/orbit/enroll + /api/v1/osquery/enroll (works on Fleet Free)
@@ -30,3 +32,4 @@ TOKEN_SWAP_MODE = "orbit"
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
 # - PROXY_HMAC_SECRET     (Random >= 32-byte secret for signing state & proxy tokens)
 # - FLEET_ENROLL_SECRET   (Fleet enroll secret, required when TOKEN_SWAP_MODE = "orbit")
+# - FLEET_API_TOKEN       (Optional Fleet API token to auto-clean stale hosts on re-enrollment conflict)

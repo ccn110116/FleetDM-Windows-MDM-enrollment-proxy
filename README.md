@@ -52,11 +52,12 @@ Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_
 
 ### 2. DNS & Cloudflare Worker Configuration
 1. Add DNS record in Cloudflare for `enterpriseenrollment.ccn11.com` (Proxied `CNAME` or `AAAA 100::` placeholder for the Worker route).
-2. Configure `wrangler.toml` variables (`FLEET_BASE_URL`, `PROXY_BASE_URL`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ALLOWED_APP_RU`, `TOKEN_SWAP_MODE`).
+2. Configure `wrangler.toml` variables (`FLEET_BASE_URL`, `PROXY_BASE_URL`, `ENTRA_TENANT_ID` as a tenant GUID, `ENTRA_CLIENT_ID`, `ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`, `ALLOW_GUEST_USERS`, `TOKEN_SWAP_MODE`).
 3. Set Secrets (in **Cloudflare Dashboard > Workers & Pages > Settings > Variables and Secrets**, or via `wrangler secret put`):
    - `ENTRA_CLIENT_SECRET`
-   - `PROXY_HMAC_SECRET` (generate e.g. `openssl rand -base64 32`)
+   - `PROXY_HMAC_SECRET` (random >= 32-byte secret, e.g. `openssl rand -base64 32`)
    - `FLEET_ENROLL_SECRET` (from Fleet UI: **Hosts > Add hosts > Enroll secret**)
+   - `FLEET_API_TOKEN` *(optional)* — Fleet API token (e.g. from an admin/maintainer API-only user). When set in `orbit` mode, if a device re-enrolls from Windows Settings and hits Fleet's `enrolled = 1` conflict, the Worker automatically deletes the stale host record and retries enrollment once.
 
 ### 3. Deploying via Cloudflare Online (GitHub / Dashboard)
 - Connect this repository in **Cloudflare Dashboard > Workers & Pages > Create > Connect to Git** (build command: none / default Wrangler deploy; Cloudflare runs `npm install` + `wrangler deploy` automatically using `wrangler.toml`).

@@ -1,4 +1,5 @@
 import { XMLParser } from "fast-xml-parser";
+import { BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "./errors";
 import type {
   DiscoveryRequestData,
   EnrollmentRequestData,
@@ -6,6 +7,9 @@ import type {
 } from "./types";
 
 export const SOAP_CONTENT_TYPE = "application/soap+xml; charset=utf-8";
+export const MAX_DISCOVERY_BODY_BYTES = 64 * 1024;
+export const MAX_POLICY_BODY_BYTES = 64 * 1024;
+export const MAX_ENROLLMENT_BODY_BYTES = 256 * 1024;
 
 export const ENROLL_ENCODE_BASE64 =
   "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd#base64binary";
@@ -20,8 +24,64 @@ const soapParser = new XMLParser({
   parseTagValue: false,
   parseAttributeValue: false,
   trimValues: true,
+  processEntities: false,
   isArray: (tagName) => tagName === "AuthPolicy" || tagName === "ContextItem",
 });
+
+const FORBIDDEN_XML_PATTERNS = [/<!doctype/i, /<!entity/i, /<!--/, /<!\[cdata\[/i];
+
+export async function readLimitedSoapBody(request: Request, maxBytes: number): Promise<string> {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader) {
+    const declaredLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+
+  if (!request.body) {
+    return "";
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export function assertSafeSoapXml(xmlBody: string): void {
+  if (!xmlBody.trim()) {
+    throw new BadRequestError("Empty SOAP request body", "Empty SOAP request body");
+  }
+  for (const pattern of FORBIDDEN_XML_PATTERNS) {
+    if (pattern.test(xmlBody)) {
+      throw new BadRequestError(
+        `SOAP body contains forbidden XML construct matching ${pattern}`,
+        "Unsupported XML construct in SOAP request",
+      );
+    }
+  }
+}
 
 export function escapeXml(value: string): string {
   return value
@@ -61,19 +121,20 @@ function parseEnvelope(xmlBody: string): {
   body: Record<string, unknown>;
   messageId: string;
 } {
+  assertSafeSoapXml(xmlBody);
   const parsed = soapParser.parse(xmlBody) as Record<string, unknown>;
   const envelope = asRecord(parsed?.Envelope);
   if (!envelope) {
-    throw new Error("Invalid SOAP request: missing Envelope");
+    throw new BadRequestError("Invalid SOAP request: missing Envelope");
   }
   const header = asRecord(envelope.Header);
   const body = asRecord(envelope.Body);
   if (!header || !body) {
-    throw new Error("Invalid SOAP request: missing Header or Body");
+    throw new BadRequestError("Invalid SOAP request: missing Header or Body");
   }
   const messageId = extractText(header.MessageID);
   if (!messageId) {
-    throw new Error("Invalid SOAP request: missing MessageID");
+    throw new BadRequestError("Invalid SOAP request: missing MessageID");
   }
   return { envelope, header, body, messageId };
 }
@@ -85,6 +146,13 @@ function extractHeaderBinarySecurityToken(
   if (!security) return null;
   const bst = security.BinarySecurityToken;
   if (!bst) return null;
+  if (Array.isArray(bst)) {
+    throw new BadRequestError(
+      "Multiple BinarySecurityToken elements in SOAP header",
+      "Duplicate BinarySecurityToken in SOAP header",
+      "a:InvalidSecurity",
+    );
+  }
   const content = extractText(bst);
   if (!content) return null;
   return {
@@ -120,11 +188,11 @@ export function parseDiscoveryRequest(xmlBody: string): DiscoveryRequestData {
   const { body, messageId } = parseEnvelope(xmlBody);
   const discover = asRecord(body.Discover);
   if (!discover) {
-    throw new Error("Invalid Discover request: missing Discover element");
+    throw new BadRequestError("Invalid Discover request: missing Discover element");
   }
   const request = asRecord(discover.request);
   if (!request) {
-    throw new Error("Invalid Discover request: missing request element");
+    throw new BadRequestError("Invalid Discover request: missing request element");
   }
 
   const emailAddress = extractText(request.EmailAddress);
@@ -151,7 +219,7 @@ export function parsePolicyRequest(xmlBody: string): {
 } {
   const { header, body, messageId } = parseEnvelope(xmlBody);
   if (!asRecord(body.GetPolicies)) {
-    throw new Error("Invalid Policy request: missing GetPolicies element");
+    throw new BadRequestError("Invalid Policy request: missing GetPolicies element");
   }
   return {
     messageId,
@@ -163,7 +231,7 @@ export function parseEnrollmentRequest(xmlBody: string): EnrollmentRequestData {
   const { header, body, messageId } = parseEnvelope(xmlBody);
   const rst = asRecord(body.RequestSecurityToken);
   if (!rst) {
-    throw new Error("Invalid Enrollment request: missing RequestSecurityToken element");
+    throw new BadRequestError("Invalid Enrollment request: missing RequestSecurityToken element");
   }
 
   const contextItems: Record<string, string> = {};
@@ -189,8 +257,9 @@ export function parseEnrollmentRequest(xmlBody: string): EnrollmentRequestData {
 }
 
 /**
- * Replaces ONLY the `<wsse:BinarySecurityToken>` inside `<s:Header>`, leaving `<s:Body>`
+ * Replaces ONLY the single `<wsse:BinarySecurityToken>` inside `<s:Header>`, leaving `<s:Body>`
  * (including the client's CSR `<wsse:BinarySecurityToken>` inside `<RequestSecurityToken>`) untouched.
+ * Rejects comments/CDATA/DOCTYPE and ambiguous/duplicate Header or BinarySecurityToken elements.
  */
 export function replaceHeaderBinarySecurityToken(
   soapXml: string,
@@ -198,33 +267,47 @@ export function replaceHeaderBinarySecurityToken(
   newValueType: string,
   newEncodingType = ENROLL_ENCODE_BASE64,
 ): string {
-  const headerRegex = /(<((?:[A-Za-z_][\w.-]*:)?)Header(?:\s[^>]*)?>)([\s\S]*?)(<\/\2Header>)/;
-  const headerMatch = headerRegex.exec(soapXml);
-  if (!headerMatch) {
-    throw new Error("SOAP Header element not found");
+  assertSafeSoapXml(soapXml);
+
+  const headerRegex = /(<((?:[A-Za-z_][\w.-]*:)?)Header(?:\s[^>]*)?>)([\s\S]*?)(<\/\2Header>)/g;
+  const headerMatches = Array.from(soapXml.matchAll(headerRegex));
+  if (headerMatches.length !== 1) {
+    throw new BadRequestError(
+      `Expected exactly 1 SOAP Header element, found ${headerMatches.length}`,
+      "Malformed SOAP header",
+    );
   }
 
+  const headerMatch = headerMatches[0];
+  const headerStart = headerMatch.index!;
   const [fullHeader, openTag, , headerInner, closeTag] = headerMatch;
+
   const bstRegex =
-    /<((?:[A-Za-z_][\w.-]*:)?)BinarySecurityToken(?:\s[^>]*)?>[\s\S]*?<\/\1BinarySecurityToken>/;
-  const bstMatch = bstRegex.exec(headerInner);
-  if (!bstMatch) {
-    throw new Error("Header BinarySecurityToken element not found");
+    /<((?:[A-Za-z_][\w.-]*:)?)BinarySecurityToken(?:\s[^>]*)?>[\s\S]*?<\/\1BinarySecurityToken>/g;
+  const bstMatches = Array.from(headerInner.matchAll(bstRegex));
+  if (bstMatches.length !== 1) {
+    throw new BadRequestError(
+      `Expected exactly 1 BinarySecurityToken in SOAP Header, found ${bstMatches.length}`,
+      "Invalid BinarySecurityToken in SOAP header",
+      "a:InvalidSecurity",
+    );
   }
 
+  const bstMatch = bstMatches[0];
+  const bstStart = bstMatch.index!;
   const prefix = bstMatch[1] ?? "";
   const replacement = `<${prefix}BinarySecurityToken ValueType="${escapeXml(newValueType)}" EncodingType="${escapeXml(newEncodingType)}">${escapeXml(newToken)}</${prefix}BinarySecurityToken>`;
   const updatedHeaderInner =
-    headerInner.slice(0, bstMatch.index) +
+    headerInner.slice(0, bstStart) +
     replacement +
-    headerInner.slice(bstMatch.index + bstMatch[0].length);
+    headerInner.slice(bstStart + bstMatch[0].length);
 
   return (
-    soapXml.slice(0, headerMatch.index) +
+    soapXml.slice(0, headerStart) +
     openTag +
     updatedHeaderInner +
     closeTag +
-    soapXml.slice(headerMatch.index + fullHeader.length)
+    soapXml.slice(headerStart + fullHeader.length)
   );
 }
 
@@ -338,15 +421,11 @@ export function buildGetPoliciesResponseXml(messageId: string): string {
 export function buildSoapFaultXml(opts: {
   relatesTo: string;
   action: string;
-  subcode:
-    | "s:messageformat"
-    | "s:authentication"
-    | "s:authorization"
-    | "s:enrollmentserver"
-    | "a:invalidsecurity";
+  subcode: SoapFaultSubcode;
   reason: string;
 }): string {
   const correlationId = crypto.randomUUID();
+  const codeValue = opts.subcode === "s:EnrollmentServer" ? "s:Receiver" : "s:Sender";
   return `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing">
   <s:Header>
@@ -357,7 +436,7 @@ export function buildSoapFaultXml(opts: {
   <s:Body>
     <s:Fault>
       <s:Code>
-        <s:Value>s:receiver</s:Value>
+        <s:Value>${codeValue}</s:Value>
         <s:Subcode>
           <s:Value>${escapeXml(opts.subcode)}</s:Value>
         </s:Subcode>

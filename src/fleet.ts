@@ -1,4 +1,5 @@
 import { bytesToBase64, deriveHardwareUuid } from "./crypto";
+import { BadRequestError, UpstreamError } from "./errors";
 import type { WorkerConfig } from "./types";
 import { SOAP_CONTENT_TYPE } from "./xml";
 
@@ -11,6 +12,12 @@ export interface DeviceContextForFleet {
   osVersion: string;
 }
 
+export interface FleetProgrammaticResult {
+  binaryToken: string;
+  hardwareUuid: string;
+  hostname: string;
+}
+
 /**
  * Registers or updates a Windows host via Fleet's Orbit + Osquery enrollment endpoints
  * using `FLEET_ENROLL_SECRET`, then encodes the resulting `orbit_node_key` into
@@ -20,18 +27,20 @@ export async function mintFleetProgrammaticBinaryToken(
   config: WorkerConfig,
   device: DeviceContextForFleet,
   fetcher: typeof fetch = fetch,
-): Promise<string> {
+): Promise<FleetProgrammaticResult> {
   if (!config.fleetEnrollSecret) {
-    throw new Error("FLEET_ENROLL_SECRET is required for orbit token swap mode");
+    throw new UpstreamError("FLEET_ENROLL_SECRET is required for orbit token swap mode");
   }
 
   const rawId = device.hwDevId || device.deviceId;
   if (!rawId) {
-    throw new Error("Missing HWDevID and DeviceID in RequestSecurityToken AdditionalContext");
+    throw new BadRequestError(
+      "Missing HWDevID and DeviceID in RequestSecurityToken AdditionalContext",
+      "Missing required device identifiers",
+    );
   }
 
   const hardwareUuid = await deriveHardwareUuid(rawId);
-  const hardwareSerial = rawId.slice(0, 255);
   const hostname = (device.deviceName || `win-${hardwareUuid.slice(0, 8)}`).slice(0, 255);
 
   const orbitResp = await fetcher(`${config.fleetBaseUrl}/api/fleet/orbit/enroll`, {
@@ -40,7 +49,6 @@ export async function mintFleetProgrammaticBinaryToken(
     body: JSON.stringify({
       enroll_secret: config.fleetEnrollSecret,
       hardware_uuid: hardwareUuid,
-      hardware_serial: hardwareSerial,
       hostname,
       computer_name: hostname,
       platform: "windows",
@@ -50,7 +58,9 @@ export async function mintFleetProgrammaticBinaryToken(
 
   if (!orbitResp.ok) {
     const errText = await orbitResp.text();
-    throw new Error(`Fleet orbit enroll failed (HTTP ${orbitResp.status}): ${errText}`);
+    throw new UpstreamError(
+      `Fleet orbit enroll failed (HTTP ${orbitResp.status}): ${errText.slice(0, 300)}`,
+    );
   }
 
   const orbitData = (await orbitResp.json()) as {
@@ -59,7 +69,7 @@ export async function mintFleetProgrammaticBinaryToken(
     message?: string;
   };
   if (!orbitData.orbit_node_key) {
-    throw new Error(
+    throw new UpstreamError(
       `Fleet orbit enroll did not return orbit_node_key: ${orbitData.error || orbitData.message || "unknown error"}`,
     );
   }
@@ -80,7 +90,6 @@ export async function mintFleetProgrammaticBinaryToken(
         },
         system_info: {
           uuid: hardwareUuid,
-          hardware_serial: hardwareSerial,
           hostname,
           computer_name: hostname,
         },
@@ -93,7 +102,9 @@ export async function mintFleetProgrammaticBinaryToken(
 
   if (!osqueryResp.ok) {
     const errText = await osqueryResp.text();
-    throw new Error(`Fleet osquery enroll failed (HTTP ${osqueryResp.status}): ${errText}`);
+    throw new UpstreamError(
+      `Fleet osquery enroll failed (HTTP ${osqueryResp.status}): ${errText.slice(0, 300)}`,
+    );
   }
 
   const osqueryData = (await osqueryResp.json()) as {
@@ -102,7 +113,7 @@ export async function mintFleetProgrammaticBinaryToken(
     error?: string;
   };
   if (!osqueryData.node_key || osqueryData.node_invalid) {
-    throw new Error(
+    throw new UpstreamError(
       `Fleet osquery enroll rejected host: ${osqueryData.error || "node_invalid=true"}`,
     );
   }
@@ -113,7 +124,11 @@ export async function mintFleetProgrammaticBinaryToken(
       orbit_node_key: orbitData.orbit_node_key,
     },
   };
-  return bytesToBase64(encoder.encode(JSON.stringify(tokenPayload)));
+  return {
+    binaryToken: bytesToBase64(encoder.encode(JSON.stringify(tokenPayload))),
+    hardwareUuid,
+    hostname,
+  };
 }
 
 export async function forwardSoapToFleet(
@@ -148,4 +163,85 @@ export async function forwardSoapToFleet(
     status: upstreamResp.status,
     headers: respHeaders,
   });
+}
+
+/**
+ * Checks whether Fleet's WSTEP response is a SOAP Fault caused by a stale
+ * `host_mdm.enrolled = 1` record blocking re-enrollment (including Fleet's "elegible" spelling).
+ */
+export function isFleetMdmConflictFault(responseBody: string): boolean {
+  const lower = responseBody.toLowerCase();
+  return (
+    lower.includes("not elegible for windows mdm enrollment") ||
+    lower.includes("not eligible for windows mdm enrollment") ||
+    lower.includes("enrolled to another host")
+  );
+}
+
+/**
+ * Looks up a host in Fleet by its deterministic hardware UUID and deletes it so a
+ * Windows device can cleanly re-enroll via Windows Settings.
+ */
+export async function deleteFleetHostByUuid(
+  config: WorkerConfig,
+  hardwareUuid: string,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  if (!config.fleetApiToken) {
+    return false;
+  }
+
+  const authHeaders = {
+    Authorization: `Bearer ${config.fleetApiToken}`,
+    Accept: "application/json",
+  };
+
+  let hostId: number | null = null;
+
+  const byIdResp = await fetcher(
+    `${config.fleetBaseUrl}/api/v1/fleet/hosts/identifier/${encodeURIComponent(hardwareUuid)}`,
+    { method: "GET", headers: authHeaders },
+  );
+
+  if (byIdResp.ok) {
+    const data = (await byIdResp.json()) as { host?: { id?: number } };
+    if (typeof data.host?.id === "number") {
+      hostId = data.host.id;
+    }
+  } else if (byIdResp.status !== 404) {
+    // Fallback to query search in case the Fleet version restricts /hosts/identifier
+    const queryResp = await fetcher(
+      `${config.fleetBaseUrl}/api/v1/fleet/hosts?query=${encodeURIComponent(hardwareUuid)}`,
+      { method: "GET", headers: authHeaders },
+    );
+    if (queryResp.ok) {
+      const listData = (await queryResp.json()) as {
+        hosts?: Array<{ id?: number; uuid?: string }>;
+      };
+      const match = listData.hosts?.find(
+        (h) => typeof h.id === "number" && h.uuid?.toLowerCase() === hardwareUuid.toLowerCase(),
+      );
+      if (match && typeof match.id === "number") {
+        hostId = match.id;
+      }
+    }
+  }
+
+  if (hostId === null) {
+    return false;
+  }
+
+  const deleteResp = await fetcher(`${config.fleetBaseUrl}/api/v1/fleet/hosts/${hostId}`, {
+    method: "DELETE",
+    headers: authHeaders,
+  });
+
+  if (!deleteResp.ok && deleteResp.status !== 404) {
+    const errText = await deleteResp.text();
+    throw new UpstreamError(
+      `Failed to delete stale Fleet host ${hostId} (HTTP ${deleteResp.status}): ${errText.slice(0, 300)}`,
+    );
+  }
+
+  return true;
 }
