@@ -1,5 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 import { BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "./errors";
+import { XMLBuilder, XMLParser } from "fast-xml-parser";
+import { base64ToBytes, bytesToBase64 } from "./crypto";
 import type {
   DiscoveryRequestData,
   EnrollmentRequestData,
@@ -447,4 +449,135 @@ export function buildSoapFaultXml(opts: {
     </s:Fault>
   </s:Body>
 </s:Envelope>`;
+}
+
+export const BINARY_SECURITY_PROVISION_DOC =
+  "http://schemas.microsoft.com/5.0.0.0/ConfigurationManager/Enrollment/DeviceEnrollmentProvisionDoc";
+
+type OrderedXmlNode = Record<string, unknown> & {
+  ":@"?: Record<string, string>;
+  "#text"?: string;
+};
+
+const orderedParser = new XMLParser({
+  preserveOrder: true,
+  ignoreAttributes: false,
+  attributeNamePrefix: "@_",
+  removeNSPrefix: false,
+  parseTagValue: false,
+  parseAttributeValue: false,
+  trimValues: false,
+  processEntities: false,
+});
+
+const orderedBuilder = new XMLBuilder({
+  preserveOrder: true,
+  ignoreAttributes: false,
+  attributeNamePrefix: "@_",
+  suppressEmptyNode: false,
+  format: false,
+});
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function getNodeTagName(node: OrderedXmlNode): string | undefined {
+  return Object.keys(node).find(
+    (k) => k !== ":@" && k !== "#text" && !k.startsWith("?"),
+  );
+}
+
+function getLocalName(tagName: string): string {
+  const idx = tagName.indexOf(":");
+  return idx === -1 ? tagName : tagName.slice(idx + 1);
+}
+
+function findNodeDeep(
+  nodes: OrderedXmlNode[],
+  predicate: (node: OrderedXmlNode, tagName: string) => boolean,
+): { node: OrderedXmlNode; tagName: string } | null {
+  for (const node of nodes) {
+    const tagName = getNodeTagName(node);
+    if (!tagName) continue;
+    if (predicate(node, tagName)) {
+      return { node, tagName };
+    }
+    const children = node[tagName];
+    if (Array.isArray(children)) {
+      const found = findNodeDeep(children as OrderedXmlNode[], predicate);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses Fleet's WSTEP response and inner `<wap-provisioningdoc>` using
+ * XMLParser + XMLBuilder (`preserveOrder: true`), updating only
+ * `<characteristic type="APPLICATION"><parm name="NAME" value="...">`.
+ */
+export function rewriteProvisioningDocName(
+  soapXml: string,
+  customName: string,
+): string {
+  const trimmedName = customName.trim();
+  if (!trimmedName) return soapXml;
+
+  try {
+    const soapNodes = orderedParser.parse(soapXml) as OrderedXmlNode[];
+    const bstMatch = findNodeDeep(
+      soapNodes,
+      (node, tagName) =>
+        getLocalName(tagName) === "BinarySecurityToken" &&
+        node[":@"]?.["@_ValueType"] === BINARY_SECURITY_PROVISION_DOC,
+    );
+    if (!bstMatch) return soapXml;
+
+    const bstChildren = bstMatch.node[bstMatch.tagName];
+    if (!Array.isArray(bstChildren)) return soapXml;
+
+    const textNode = (bstChildren as OrderedXmlNode[]).find(
+      (c) => typeof c["#text"] === "string",
+    );
+    if (!textNode || typeof textNode["#text"] !== "string") return soapXml;
+
+    const docXml = utf8Decoder.decode(base64ToBytes(textNode["#text"]));
+    const docNodes = orderedParser.parse(docXml) as OrderedXmlNode[];
+
+    const provDoc = findNodeDeep(
+      docNodes,
+      (_node, tagName) => getLocalName(tagName) === "wap-provisioningdoc",
+    );
+    if (!provDoc || !Array.isArray(provDoc.node[provDoc.tagName])) {
+      return soapXml;
+    }
+
+    const appChar = (provDoc.node[provDoc.tagName] as OrderedXmlNode[]).find(
+      (child) =>
+        getNodeTagName(child) === "characteristic" &&
+        child[":@"]?.["@_type"] === "APPLICATION",
+    );
+    if (!appChar || !Array.isArray(appChar.characteristic)) {
+      return soapXml;
+    }
+
+    const nameParm = (appChar.characteristic as OrderedXmlNode[]).find(
+      (child) =>
+        getNodeTagName(child) === "parm" &&
+        child[":@"]?.["@_name"] === "NAME",
+    );
+    if (!nameParm || !nameParm[":@"]) {
+      return soapXml;
+    }
+
+    nameParm[":@"]["@_value"] = trimmedName;
+
+    const updatedDocXml = orderedBuilder.build(docNodes);
+    textNode["#text"] = bytesToBase64(utf8Encoder.encode(updatedDocXml));
+
+    return orderedBuilder.build(soapNodes);
+  } catch (err) {
+    console.error("Failed to rewrite provisioning doc display name", err);
+    return soapXml;
+  }
 }
