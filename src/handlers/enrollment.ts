@@ -21,8 +21,11 @@ import {
   parseEnrollmentRequest,
   readLimitedSoapBody,
   replaceHeaderBinarySecurityToken,
+  rewriteProvisioningDocName,
   SOAP_CONTENT_TYPE,
 } from "../xml";
+
+const CUSTOM_MDM_DISPLAY_NAME = "ccn110116";
 
 const encoder = new TextEncoder();
 const ENROLL_FAULT_ACTION =
@@ -100,54 +103,64 @@ export async function handleEnrollment(
       fleetValueType,
     );
 
-    const fleetResp = await forwardSoapToFleet(
+let fleetResp = await forwardSoapToFleet(
       `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
       updatedSoap,
       request.headers,
       fetcher,
     );
+    let fleetRespBody = await fleetResp.text();
 
     if (
       config.tokenSwapMode === "orbit" &&
       config.fleetApiToken &&
-      mintedHardwareUuid
+      mintedHardwareUuid &&
+      isFleetMdmConflictFault(fleetRespBody)
     ) {
-      const fleetRespBody = await fleetResp.text();
-      if (isFleetMdmConflictFault(fleetRespBody)) {
-        const deleted = await deleteFleetHostByUuid(config, mintedHardwareUuid, fetcher);
-        if (deleted) {
-          console.log("Enrollment.svc deleted stale Fleet host and retrying enrollment", {
-            upn: proxyClaims.upn,
-            hardwareUuid: mintedHardwareUuid,
-          });
-          const reminted = await mintFleetProgrammaticBinaryToken(
-            config,
-            {
-              hwDevId: parsed.contextItems.HWDevID || "",
-              deviceId: parsed.contextItems.DeviceID || "",
-              deviceName: parsed.contextItems.DeviceName || "",
-              osVersion: parsed.contextItems.OSVersion || "",
-            },
-            fetcher,
-          );
-          const retriedSoap = replaceHeaderBinarySecurityToken(
-            rawBody,
-            reminted.binaryToken,
-            BINARY_SECURITY_DEVICE_ENROLL,
-          );
-          return await forwardSoapToFleet(
-            `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
-            retriedSoap,
-            request.headers,
-            fetcher,
-          );
-        }
+      const deleted = await deleteFleetHostByUuid(config, mintedHardwareUuid, fetcher);
+      if (deleted) {
+        console.log("Enrollment.svc deleted stale Fleet host and retrying enrollment", {
+          upn: proxyClaims.upn,
+          hardwareUuid: mintedHardwareUuid,
+        });
+        const reminted = await mintFleetProgrammaticBinaryToken(
+          config,
+          {
+            hwDevId: parsed.contextItems.HWDevID || "",
+            deviceId: parsed.contextItems.DeviceID || "",
+            deviceName: parsed.contextItems.DeviceName || "",
+            osVersion: parsed.contextItems.OSVersion || "",
+          },
+          fetcher,
+        );
+        const retriedSoap = replaceHeaderBinarySecurityToken(
+          rawBody,
+          reminted.binaryToken,
+          BINARY_SECURITY_DEVICE_ENROLL,
+        );
+        fleetResp = await forwardSoapToFleet(
+          `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
+          retriedSoap,
+          request.headers,
+          fetcher,
+        );
+        fleetRespBody = await fleetResp.text();
       }
-      return new Response(fleetRespBody, {
-        status: fleetResp.status,
-        headers: fleetResp.headers,
-      });
     }
+
+    if (!fleetResp.ok || /<(?:\w+:)?fault\b/i.test(fleetRespBody)) {
+      console.error("Fleet Enrollment.svc returned fault/error", {
+        status: fleetResp.status,
+        body: fleetRespBody.slice(0, 1500),
+      });
+    } else if (CUSTOM_MDM_DISPLAY_NAME) {
+      fleetRespBody = rewriteProvisioningDocName(fleetRespBody, CUSTOM_MDM_DISPLAY_NAME);
+    }
+
+    return new Response(fleetRespBody, {
+      status: fleetResp.status,
+      headers: fleetResp.headers,
+    });
 
     return fleetResp;
   } catch (err) {
