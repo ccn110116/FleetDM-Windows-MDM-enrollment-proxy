@@ -18,13 +18,13 @@ const config = {
   tokenSwapMode: "orbit",
 };
 
-async function createState(isSilent) {
+async function createState(silentAttempted) {
   const nowSec = Math.floor(Date.now() / 1000);
   const state = {
     v: 1,
     app_ru: appRu,
     login_hint: "user@example.com",
-    is_silent: isSilent,
+    silent_attempted: silentAttempted,
     nonce: "original-nonce",
     code_verifier: "original-code-verifier",
     iat: nowSec,
@@ -40,7 +40,7 @@ function getAuthorizeUrl(response) {
 }
 
 describe("Entra silent SSO", () => {
-  it("starts authorization with prompt=none and a silent state", async () => {
+  it("starts authorization with prompt=none and a silent-attempt state", async () => {
     const response = await handleAuthStart(
       new Request(`https://proxy.example.com/auth?appru=${encodeURIComponent(appRu)}`),
       config,
@@ -52,47 +52,55 @@ describe("Entra silent SSO", () => {
 
     assert.equal(response.status, 302);
     assert.equal(authorizeUrl.searchParams.get("prompt"), "none");
-    assert.equal(state.is_silent, true);
+    assert.equal(state.silent_attempted, true);
     assert.equal(state.app_ru, appRu);
   });
 
-  it("retries login_required once with a fresh interactive state", async () => {
+  it("retries eligible silent errors once with a fresh interactive state", async () => {
     const oldStateToken = await createState(true);
     const oldState = await verifyAndUnsealToken(oldStateToken, secret);
-    const response = await handleAuthCallback(
-      new Request(
-        `https://proxy.example.com/auth/callback?error=login_required&state=${encodeURIComponent(oldStateToken)}`,
-      ),
-      config,
-    );
-    const authorizeUrl = getAuthorizeUrl(response);
-    const newStateToken = authorizeUrl.searchParams.get("state");
-    assert.ok(newStateToken);
-    const newState = await verifyAndUnsealToken(newStateToken, secret);
-
-    assert.equal(response.status, 302);
-    assert.equal(authorizeUrl.searchParams.has("prompt"), false);
-    assert.equal(authorizeUrl.searchParams.get("login_hint"), oldState.login_hint);
-    assert.notEqual(newStateToken, oldStateToken);
-    assert.equal(newState.is_silent, false);
-    assert.equal(newState.app_ru, oldState.app_ru);
-    assert.equal(newState.login_hint, oldState.login_hint);
-    assert.notEqual(newState.nonce, oldState.nonce);
-    assert.notEqual(newState.code_verifier, oldState.code_verifier);
-    assert.ok(newState.iat >= oldState.iat);
-    assert.ok(newState.exp > newState.iat);
-    assert.equal(
-      authorizeUrl.searchParams.get("code_challenge"),
-      await sha256Base64Url(newState.code_verifier),
-    );
-  });
-
-  it("does not retry when state is already interactive or the error is access_denied", async () => {
-    const stateToken = await createState(false);
-    for (const error of ["login_required", "access_denied"]) {
+    for (const error of ["login_required", "interaction_required"]) {
       const response = await handleAuthCallback(
         new Request(
-          `https://proxy.example.com/auth/callback?error=${error}&state=${encodeURIComponent(stateToken)}`,
+          `https://proxy.example.com/auth/callback?error=${error}&state=${encodeURIComponent(oldStateToken)}`,
+        ),
+        config,
+      );
+      const authorizeUrl = getAuthorizeUrl(response);
+      const newStateToken = authorizeUrl.searchParams.get("state");
+      assert.ok(newStateToken);
+      const newState = await verifyAndUnsealToken(newStateToken, secret);
+
+      assert.equal(response.status, 302);
+      assert.equal(authorizeUrl.searchParams.has("prompt"), false);
+      assert.equal(authorizeUrl.searchParams.get("login_hint"), oldState.login_hint);
+      assert.notEqual(newStateToken, oldStateToken);
+      assert.equal(newState.silent_attempted, false);
+      assert.equal(newState.app_ru, oldState.app_ru);
+      assert.equal(newState.login_hint, oldState.login_hint);
+      assert.notEqual(newState.nonce, oldState.nonce);
+      assert.notEqual(newState.code_verifier, oldState.code_verifier);
+      assert.ok(newState.iat >= oldState.iat);
+      assert.ok(newState.exp > newState.iat);
+      assert.equal(
+        authorizeUrl.searchParams.get("code_challenge"),
+        await sha256Base64Url(newState.code_verifier),
+      );
+    }
+  });
+
+  it("does not retry when silent auth was already attempted or error is not eligible", async () => {
+    const stateToken = await createState(false);
+    const silentStateToken = await createState(true);
+    for (const [error, state] of [
+      ["login_required", stateToken],
+      ["interaction_required", stateToken],
+      ["access_denied", silentStateToken],
+      ["consent_required", silentStateToken],
+    ]) {
+      const response = await handleAuthCallback(
+        new Request(
+          `https://proxy.example.com/auth/callback?error=${error}&state=${encodeURIComponent(state)}`,
         ),
         config,
       );

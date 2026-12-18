@@ -36,7 +36,7 @@ export interface OidcStatePayload {
   v: 1;
   app_ru: string;
   login_hint?: string;
-  is_silent?: boolean;
+  silent_attempted?: boolean;
   nonce: string;
   code_verifier: string;
   iat: number;

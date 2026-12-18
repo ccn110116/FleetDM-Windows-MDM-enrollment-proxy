@@ -13,7 +13,7 @@ import type { OidcStatePayload, ProxyTokenPayload, WorkerConfig } from "../types
 
 const STATE_TTL_SECONDS = 300;
 const AUTO_SUBMIT_SCRIPT = "document.forms[0].submit();";
-const SILENT_LOGIN_ERRORS = new Set(["login_required", "interaction_required", "consent_required"]);
+const SILENT_LOGIN_ERRORS = new Set(["login_required", "interaction_required"]);
 
 function escapeHtml(value: string): string {
   return value
@@ -127,7 +127,7 @@ export async function handleAuthStart(
     v: 1,
     app_ru: appRu,
     login_hint: loginHint,
-    is_silent: true,
+    silent_attempted: true,
     nonce,
     code_verifier: codeVerifier,
     iat: nowSec,
@@ -186,7 +186,7 @@ export async function handleAuthCallback(
         return htmlErrorResponse(400, "Invalid redirect target", "Disallowed callback target.");
       }
 
-      if (statePayload.is_silent === true) {
+      if (statePayload.silent_attempted === true) {
         const nowSec = Math.floor(Date.now() / 1000);
         const nonce = randomTokenString(24);
         const codeVerifier = randomTokenString(32);
@@ -194,7 +194,7 @@ export async function handleAuthCallback(
           v: 1,
           app_ru: statePayload.app_ru,
           login_hint: statePayload.login_hint,
-          is_silent: false,
+          silent_attempted: false,
           nonce,
           code_verifier: codeVerifier,
           iat: nowSec,
