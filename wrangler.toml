@@ -9,24 +9,24 @@ routes = [
 ]
 
 [vars]
-# FLEET_BASE_URL = "https://mdm.ccn11.com"
-# PROXY_BASE_URL = "https://enterpriseenrollment.ccn11.com"
+FLEET_BASE_URL = "https://mdm.ccn11.com"
+PROXY_BASE_URL = "https://enterpriseenrollment.ccn11.com"
 # Set to your Microsoft Entra ID Directory (tenant) ID GUID
-# ENTRA_TENANT_ID = "REPLACE_WITH_ENTRA_TENANT_ID"
+ENTRA_TENANT_ID = "800aaca8-e97c-482f-bec2-a64855215cce"
 # Set to your Microsoft Entra App Registration Application (client) ID GUID
-# ENTRA_CLIENT_ID = "REPLACE_WITH_ENTRA_CLIENT_ID"
+ENTRA_CLIENT_ID = "d9c6e1d2-0c76-4052-b5c0-e29c950deeb0"
 # Comma-separated allowlist for /auth -> /auth/callback form POST target
-# ALLOWED_APP_RU = "ms-app://windows.immersivecontrolpanel"
+ALLOWED_APP_RU = "ms-app://windows.immersivecontrolpanel"
 # Optional comma-separated allowlist of allowed UPN/email domains (strongly recommended in production)
-# ALLOWED_EMAIL_DOMAINS = ""
+ALLOWED_EMAIL_DOMAINS = "ccn11.com"
 # Set to "true" only if B2B guest (#EXT#) accounts should be permitted to enroll devices
-# ALLOW_GUEST_USERS = "false"
+ALLOW_GUEST_USERS = "false"
 # Short-lived proxy token TTL in seconds (integer between 30 and 600)
-# PROXY_TOKEN_TTL_SECONDS = "120"
+PROXY_TOKEN_TTL_SECONDS = "120"
 # Token swap mode for Fleet:
 # - "orbit" (default): Uses FLEET_ENROLL_SECRET via /api/fleet/orbit/enroll + /api/v1/osquery/enroll (works on Fleet Free)
 # - "entra_jwt": Passes the Entra ID token to Fleet (requires Fleet Premium with windows_entra_tenant_ids configured)
-# TOKEN_SWAP_MODE = "orbit"
+TOKEN_SWAP_MODE = "orbit"
 
 # Required secrets (set via `wrangler secret put` or Cloudflare Dashboard -> Variables and Secrets):
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
