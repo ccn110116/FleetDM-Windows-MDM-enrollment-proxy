@@ -13,7 +13,6 @@ import type { OidcStatePayload, ProxyTokenPayload, WorkerConfig } from "../types
 
 const STATE_TTL_SECONDS = 300;
 const AUTO_SUBMIT_SCRIPT = "document.forms[0].submit();";
-const SILENT_LOGIN_ERRORS = new Set(["login_required", "interaction_required"]);
 
 function escapeHtml(value: string): string {
   return value
@@ -57,36 +56,6 @@ function htmlErrorResponse(status: number, title: string, detail: string): Respo
   });
 }
 
-async function createAuthorizeUrl(
-  config: WorkerConfig,
-  state: string,
-  nonce: string,
-  codeVerifier: string,
-  loginHint: string | undefined,
-  prompt?: string,
-): Promise<URL> {
-  const codeChallenge = await sha256Base64Url(codeVerifier);
-  const authorizeUrl = new URL(
-    `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/authorize`,
-  );
-  authorizeUrl.searchParams.set("client_id", config.entraClientId);
-  authorizeUrl.searchParams.set("response_type", "code");
-  authorizeUrl.searchParams.set("redirect_uri", `${config.proxyBaseUrl}/auth/callback`);
-  authorizeUrl.searchParams.set("response_mode", "query");
-  authorizeUrl.searchParams.set("scope", "openid profile email");
-  authorizeUrl.searchParams.set("state", state);
-  authorizeUrl.searchParams.set("nonce", nonce);
-  authorizeUrl.searchParams.set("code_challenge", codeChallenge);
-  authorizeUrl.searchParams.set("code_challenge_method", "S256");
-  if (loginHint) {
-    authorizeUrl.searchParams.set("login_hint", loginHint);
-  }
-  if (prompt) {
-    authorizeUrl.searchParams.set("prompt", prompt);
-  }
-  return authorizeUrl;
-}
-
 export async function handleAuthStart(
   request: Request,
   config: WorkerConfig,
@@ -122,26 +91,35 @@ export async function handleAuthStart(
   const nowSec = Math.floor(Date.now() / 1000);
   const nonce = randomTokenString(24);
   const codeVerifier = randomTokenString(32);
+  const codeChallenge = await sha256Base64Url(codeVerifier);
 
   const statePayload: OidcStatePayload = {
     v: 1,
     app_ru: appRu,
     login_hint: loginHint,
-    silent_attempted: true,
     nonce,
     code_verifier: codeVerifier,
     iat: nowSec,
     exp: nowSec + STATE_TTL_SECONDS,
   };
   const encryptedState = await sealAndSignToken(statePayload, config.proxyHmacSecret);
-  const authorizeUrl = await createAuthorizeUrl(
-    config,
-    encryptedState,
-    nonce,
-    codeVerifier,
-    loginHint,
-    "none",
+
+  const authorizeUrl = new URL(
+    `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/authorize`,
   );
+  authorizeUrl.searchParams.set("client_id", config.entraClientId);
+  authorizeUrl.searchParams.set("response_type", "code");
+  authorizeUrl.searchParams.set("redirect_uri", `${config.proxyBaseUrl}/auth/callback`);
+  authorizeUrl.searchParams.set("response_mode", "query");
+  authorizeUrl.searchParams.set("scope", "openid profile email");
+  authorizeUrl.searchParams.set("state", encryptedState);
+  authorizeUrl.searchParams.set("nonce", nonce);
+  authorizeUrl.searchParams.set("code_challenge", codeChallenge);
+  authorizeUrl.searchParams.set("code_challenge_method", "S256");
+  if (loginHint) {
+    authorizeUrl.searchParams.set("login_hint", loginHint);
+  }
+
   return Response.redirect(authorizeUrl.toString(), 302);
 }
 
@@ -161,57 +139,6 @@ export async function handleAuthCallback(
       error: oauthError,
       description: url.searchParams.get("error_description"),
     });
-    if (SILENT_LOGIN_ERRORS.has(oauthError)) {
-      const stateParam = url.searchParams.get("state")?.trim();
-      if (!stateParam) {
-        return htmlErrorResponse(400, "Invalid callback", "Missing OIDC state parameter.");
-      }
-
-      let statePayload: OidcStatePayload;
-      try {
-        statePayload = await verifyAndUnsealToken<OidcStatePayload>(
-          stateParam,
-          config.proxyHmacSecret,
-        );
-      } catch (err) {
-        console.error("Invalid OIDC state in callback", err);
-        return htmlErrorResponse(
-          400,
-          "Invalid or expired login state",
-          "Please restart device enrollment from Windows Settings.",
-        );
-      }
-
-      if (!isAllowedAppRu(statePayload.app_ru, config.allowedAppRu)) {
-        return htmlErrorResponse(400, "Invalid redirect target", "Disallowed callback target.");
-      }
-
-      if (statePayload.silent_attempted === true) {
-        const nowSec = Math.floor(Date.now() / 1000);
-        const nonce = randomTokenString(24);
-        const codeVerifier = randomTokenString(32);
-        const fallbackState: OidcStatePayload = {
-          v: 1,
-          app_ru: statePayload.app_ru,
-          login_hint: statePayload.login_hint,
-          silent_attempted: false,
-          nonce,
-          code_verifier: codeVerifier,
-          iat: nowSec,
-          exp: nowSec + STATE_TTL_SECONDS,
-        };
-        const encryptedState = await sealAndSignToken(fallbackState, config.proxyHmacSecret);
-        const authorizeUrl = await createAuthorizeUrl(
-          config,
-          encryptedState,
-          nonce,
-          codeVerifier,
-          statePayload.login_hint,
-        );
-        return Response.redirect(authorizeUrl.toString(), 302);
-      }
-    }
-
     return htmlErrorResponse(
       401,
       "Sign-in failed",
