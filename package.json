@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --experimental-loader ./test/resolve-loader.mjs --test test/*.test.mjs"
+  },
   "dependencies": {
     "fast-xml-parser": "^5.12.1"
   },
