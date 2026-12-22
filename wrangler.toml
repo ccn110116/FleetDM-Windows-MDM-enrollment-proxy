@@ -27,9 +27,14 @@ PROXY_TOKEN_TTL_SECONDS = "120"
 # - "orbit" (default): Uses FLEET_ENROLL_SECRET via /api/fleet/orbit/enroll + /api/v1/osquery/enroll (works on Fleet Free)
 # - "entra_jwt": Passes the Entra ID token to Fleet (requires Fleet Premium with windows_entra_tenant_ids configured)
 TOKEN_SWAP_MODE = "orbit"
+# Optional HTTPS endpoint that receives POST JSON mapping Windows DeviceID to Fleet hardware_uuid after enrollment
+# DEVICE_MAPPING_WEBHOOK_URL = "https://your-app.example.com/api/device-mappings"
+# Optional custom MDM display name shown in Windows Settings (leave blank or omit to skip rewriteProvisioningDocName)
+CUSTOM_MDM_DISPLAY_NAME = "ccn110116"
 
 # Required secrets (set via `wrangler secret put` or Cloudflare Dashboard -> Variables and Secrets):
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
 # - PROXY_HMAC_SECRET     (Random >= 32-byte secret for signing state & proxy tokens)
 # - FLEET_ENROLL_SECRET   (Fleet enroll secret, required when TOKEN_SWAP_MODE = "orbit")
-# - FLEET_API_TOKEN       (Optional Fleet API token to auto-clean stale hosts on re-enrollment conflict)
+# - FLEET_API_TOKEN               (Optional Fleet API token to auto-clean stale hosts on re-enrollment conflict)
+# - DEVICE_MAPPING_WEBHOOK_SECRET (Optional secret to HMAC-SHA256 sign DEVICE_MAPPING_WEBHOOK_URL requests)

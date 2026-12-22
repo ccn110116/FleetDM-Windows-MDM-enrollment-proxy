@@ -1,6 +1,5 @@
-import { XMLParser } from "fast-xml-parser";
-import { BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "./errors";
 import { XMLBuilder, XMLParser } from "fast-xml-parser";
+import { BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "./errors";
 import { base64ToBytes, bytesToBase64 } from "./crypto";
 import type {
   DiscoveryRequestData,

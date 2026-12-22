@@ -147,11 +147,19 @@ export async function forwardSoapToFleet(
     forwardHeaders.set("SOAPAction", soapAction);
   }
 
-  const upstreamResp = await fetcher(fleetEndpointUrl, {
-    method: "POST",
-    headers: forwardHeaders,
-    body: soapBody,
-  });
+  let upstreamResp: Response;
+  try {
+    upstreamResp = await fetcher(fleetEndpointUrl, {
+      method: "POST",
+      headers: forwardHeaders,
+      body: soapBody,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    throw new UpstreamError(
+      `Fleet SOAP request failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   const respHeaders = new Headers();
   respHeaders.set(

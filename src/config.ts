@@ -21,6 +21,23 @@ function normalizeBaseUrl(raw: string, name: string): string {
   return trimmed;
 }
 
+function normalizeHttpsUrl(raw: string, name: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid URL for ${name}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`${name} must use https://`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`Credentials are not allowed in ${name}`);
+  }
+  return trimmed;
+}
+
 function parseCsv(raw?: string): string[] {
   if (!raw) return [];
   return raw
@@ -46,6 +63,10 @@ export function loadConfig(env: Env): WorkerConfig {
 
   if (!env.ENTRA_CLIENT_ID?.trim()) {
     throw new Error("Missing required environment variable: ENTRA_CLIENT_ID");
+  }
+  const entraClientId = env.ENTRA_CLIENT_ID.trim();
+  if (!GUID_REGEX.test(entraClientId)) {
+    throw new Error("ENTRA_CLIENT_ID must be a valid client GUID");
   }
   if (!env.PROXY_HMAC_SECRET || env.PROXY_HMAC_SECRET.length < 32) {
     throw new Error("Missing or too-short secret: PROXY_HMAC_SECRET (must be >= 32 characters)");
@@ -82,11 +103,15 @@ export function loadConfig(env: Env): WorkerConfig {
   const allowGuestRaw = (env.ALLOW_GUEST_USERS || "false").trim().toLowerCase();
   const allowGuestUsers = allowGuestRaw === "true" || allowGuestRaw === "1";
 
+  const deviceMappingWebhookUrl = env.DEVICE_MAPPING_WEBHOOK_URL?.trim()
+    ? normalizeHttpsUrl(env.DEVICE_MAPPING_WEBHOOK_URL, "DEVICE_MAPPING_WEBHOOK_URL")
+    : undefined;
+
   return {
     fleetBaseUrl: normalizeBaseUrl(env.FLEET_BASE_URL, "FLEET_BASE_URL"),
     proxyBaseUrl: normalizeBaseUrl(env.PROXY_BASE_URL, "PROXY_BASE_URL"),
     entraTenantId,
-    entraClientId: env.ENTRA_CLIENT_ID.trim(),
+    entraClientId,
     entraClientSecret: env.ENTRA_CLIENT_SECRET?.trim() || undefined,
     proxyHmacSecret: env.PROXY_HMAC_SECRET,
     fleetEnrollSecret: env.FLEET_ENROLL_SECRET?.trim() || undefined,
@@ -96,6 +121,9 @@ export function loadConfig(env: Env): WorkerConfig {
     allowGuestUsers,
     proxyTokenTtlSeconds,
     tokenSwapMode,
+    deviceMappingWebhookUrl,
+    deviceMappingWebhookSecret: env.DEVICE_MAPPING_WEBHOOK_SECRET?.trim() || undefined,
+    customMdmDisplayName: env.CUSTOM_MDM_DISPLAY_NAME?.trim() || undefined,
   };
 }
 

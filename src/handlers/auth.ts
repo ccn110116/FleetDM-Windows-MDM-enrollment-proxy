@@ -51,7 +51,7 @@ function htmlErrorResponse(status: number, title: string, detail: string): Respo
       Pragma: "no-cache",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     },
   });
 }
@@ -286,7 +286,7 @@ export async function handleAuthCallback(
       Pragma: "no-cache",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; frame-ancestors 'none'`,
     },
   });
 }

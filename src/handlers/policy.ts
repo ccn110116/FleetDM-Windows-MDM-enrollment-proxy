@@ -1,5 +1,5 @@
 import { bytesToBase64, unsealString, verifyProxyTokenFromSoap } from "../crypto";
-import { AuthError, BadRequestError, PayloadTooLargeError, type SoapFaultSubcode } from "../errors";
+import { AuthError, BadRequestError, PayloadTooLargeError, type SoapFaultSubcode, UpstreamError } from "../errors";
 import { forwardSoapToFleet } from "../fleet";
 import type { WorkerConfig } from "../types";
 import {
@@ -81,6 +81,9 @@ export async function handlePolicy(
     let reason = "Invalid Policy SOAP request";
     if (err instanceof AuthError || err instanceof BadRequestError) {
       subcode = err.subcode;
+      reason = err.publicMessage;
+    } else if (err instanceof UpstreamError) {
+      subcode = "s:EnrollmentServer";
       reason = err.publicMessage;
     }
     return new Response(

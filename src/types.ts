@@ -14,6 +14,9 @@ export interface Env {
   ALLOW_GUEST_USERS?: string;
   PROXY_TOKEN_TTL_SECONDS?: string;
   TOKEN_SWAP_MODE?: string;
+  DEVICE_MAPPING_WEBHOOK_URL?: string;
+  DEVICE_MAPPING_WEBHOOK_SECRET?: string;
+  CUSTOM_MDM_DISPLAY_NAME?: string;
 }
 
 export interface WorkerConfig {
@@ -30,6 +33,9 @@ export interface WorkerConfig {
   allowGuestUsers: boolean;
   proxyTokenTtlSeconds: number;
   tokenSwapMode: TokenSwapMode;
+  deviceMappingWebhookUrl?: string;
+  deviceMappingWebhookSecret?: string;
+  customMdmDisplayName?: string;
 }
 
 export interface OidcStatePayload {

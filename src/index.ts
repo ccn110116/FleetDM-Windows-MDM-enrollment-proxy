@@ -7,7 +7,7 @@ import type { Env } from "./types";
 
 export function createApp(fetcher: typeof fetch = fetch) {
   return {
-    async fetch(request: Request, env: Env): Promise<Response> {
+    async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
       const url = new URL(request.url);
       const path = url.pathname.toLowerCase();
 
@@ -33,7 +33,7 @@ export function createApp(fetcher: typeof fetch = fetch) {
         case "/enrollmentserver/policy.svc":
           return handlePolicy(request, config, fetcher);
         case "/enrollmentserver/enrollment.svc":
-          return handleEnrollment(request, config, fetcher);
+          return handleEnrollment(request, config, fetcher, ctx);
         default:
           return new Response("Not Found", { status: 404 });
       }

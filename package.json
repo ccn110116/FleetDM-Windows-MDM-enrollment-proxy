@@ -1,4 +1,8 @@
 {
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy"
+  },
   "dependencies": {
     "fast-xml-parser": "^5.12.1"
   },

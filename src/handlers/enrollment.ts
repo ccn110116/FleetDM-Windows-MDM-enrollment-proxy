@@ -25,16 +25,76 @@ import {
   SOAP_CONTENT_TYPE,
 } from "../xml";
 
-const CUSTOM_MDM_DISPLAY_NAME = "ccn110116";
-
 const encoder = new TextEncoder();
 const ENROLL_FAULT_ACTION =
   "http://schemas.microsoft.com/windows/pki/2009/01/enrollment/RSTRC/wstep";
+
+function normalizeWindowsDeviceId(raw: string): string {
+  return raw.trim().replace(/^\{|\}$/g, "").toLowerCase();
+}
+
+async function sendDeviceMappingWebhook(
+  config: WorkerConfig,
+  payload: {
+    fleet_uuid: string | null;
+    windows_device_id: string;
+    hw_dev_id: string;
+    device_name: string;
+    os_version: string;
+    upn: string;
+    enrolled_at: string;
+  },
+  fetcher: typeof fetch,
+): Promise<void> {
+  if (!config.deviceMappingWebhookUrl) {
+    return;
+  }
+
+  try {
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+
+    if (config.deviceMappingWebhookSecret) {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const key = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(config.deviceMappingWebhookSecret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const sig = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        encoder.encode(`${timestamp}.${body}`),
+      );
+      headers["X-Webhook-Timestamp"] = timestamp;
+      headers["X-Webhook-Signature"] = bytesToBase64(new Uint8Array(sig));
+    }
+
+    const resp = await fetcher(config.deviceMappingWebhookUrl, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      console.error("Device mapping webhook failed", {
+        status: resp.status,
+        body: errText.slice(0, 300),
+      });
+    }
+  } catch (err) {
+    console.error("Device mapping webhook error", err);
+  }
+}
 
 export async function handleEnrollment(
   request: Request,
   config: WorkerConfig,
   fetcher: typeof fetch = fetch,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return new Response("Method Not Allowed", { status: 405 });
@@ -103,7 +163,7 @@ export async function handleEnrollment(
       fleetValueType,
     );
 
-let fleetResp = await forwardSoapToFleet(
+    let fleetResp = await forwardSoapToFleet(
       `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
       updatedSoap,
       request.headers,
@@ -153,16 +213,35 @@ let fleetResp = await forwardSoapToFleet(
         status: fleetResp.status,
         body: fleetRespBody.slice(0, 1500),
       });
-    } else if (CUSTOM_MDM_DISPLAY_NAME) {
-      fleetRespBody = rewriteProvisioningDocName(fleetRespBody, CUSTOM_MDM_DISPLAY_NAME);
+    } else {
+      const webhookPromise = sendDeviceMappingWebhook(
+        config,
+        {
+          fleet_uuid: mintedHardwareUuid,
+          windows_device_id: normalizeWindowsDeviceId(parsed.contextItems.DeviceID || ""),
+          hw_dev_id: parsed.contextItems.HWDevID || "",
+          device_name: parsed.contextItems.DeviceName || "",
+          os_version: parsed.contextItems.OSVersion || "",
+          upn: proxyClaims.upn,
+          enrolled_at: new Date().toISOString(),
+        },
+        fetcher,
+      );
+      if (ctx) {
+        ctx.waitUntil(webhookPromise);
+      } else {
+        await webhookPromise;
+      }
+
+      if (config.customMdmDisplayName) {
+        fleetRespBody = rewriteProvisioningDocName(fleetRespBody, config.customMdmDisplayName);
+      }
     }
 
     return new Response(fleetRespBody, {
       status: fleetResp.status,
       headers: fleetResp.headers,
     });
-
-    return fleetResp;
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
       return new Response("Payload Too Large", { status: 413 });

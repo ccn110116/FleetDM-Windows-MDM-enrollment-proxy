@@ -312,11 +312,20 @@ export async function verifyEntraIdToken(
   }
   const [headerB64, payloadB64, sigB64] = parts;
 
-  const header = JSON.parse(decoder.decode(fromBase64Url(headerB64))) as {
+  let header: {
     alg?: string;
     kid?: string;
     typ?: string;
   };
+  try {
+    header = JSON.parse(decoder.decode(fromBase64Url(headerB64))) as {
+      alg?: string;
+      kid?: string;
+      typ?: string;
+    };
+  } catch {
+    throw new AuthError("Malformed id_token header");
+  }
   if (!header.alg || !header.kid) {
     throw new AuthError("id_token header missing alg or kid");
   }
@@ -356,7 +365,7 @@ export async function verifyEntraIdToken(
     throw new AuthError("Entra id_token signature verification failed");
   }
 
-  const rawClaims = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as {
+  let rawClaims: {
     sub?: string;
     upn?: string;
     preferred_username?: string;
@@ -372,6 +381,11 @@ export async function verifyEntraIdToken(
     nbf?: number;
     iat?: number;
   };
+  try {
+    rawClaims = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as typeof rawClaims;
+  } catch {
+    throw new AuthError("Malformed id_token payload");
+  }
 
   if (!Number.isFinite(rawClaims.exp) || nowSec > rawClaims.exp! + CLOCK_SKEW_SECONDS) {
     throw new AuthError("Entra id_token is expired");
