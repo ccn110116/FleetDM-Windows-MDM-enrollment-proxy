@@ -72,8 +72,10 @@ Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_
 
 ## Architecture
   ### orbit Mode (Default — Fleet Free)
-  <img width="1220" height="1043" alt="image" src="https://github.com/user-attachments/assets/b1822455-793a-4abf-9f8f-9b8cc4bd709f" />
+  <img width="1230" height="1071" alt="image" src="https://github.com/user-attachments/assets/c716eb21-9627-484e-a94d-890ce19a5c35" />
+
 
   ### entra_jwt Mode (Fleet Premium)
-  <img width="1171" height="910" alt="image" src="https://github.com/user-attachments/assets/fa2c6938-2aea-4eed-ad11-d770957b63ea" />
+  <img width="1268" height="938" alt="image" src="https://github.com/user-attachments/assets/3b09a576-2659-40de-8876-b3b3456c66ac" />
+
 
