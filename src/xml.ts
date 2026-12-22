@@ -257,6 +257,25 @@ export function parseEnrollmentRequest(xmlBody: string): EnrollmentRequestData {
   };
 }
 
+function findAllNodesDeep(
+  nodes: OrderedXmlNode[],
+  predicate: (node: OrderedXmlNode, tagName: string) => boolean,
+): Array<{ node: OrderedXmlNode; tagName: string }> {
+  const results: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+  for (const node of nodes) {
+    const tagName = getNodeTagName(node);
+    if (!tagName) continue;
+    if (predicate(node, tagName)) {
+      results.push({ node, tagName });
+    }
+    const children = node[tagName];
+    if (Array.isArray(children)) {
+      results.push(...findAllNodesDeep(children as OrderedXmlNode[], predicate));
+    }
+  }
+  return results;
+}
+
 /**
  * Replaces ONLY the single `<wsse:BinarySecurityToken>` inside `<s:Header>`, leaving `<s:Body>`
  * (including the client's CSR `<wsse:BinarySecurityToken>` inside `<RequestSecurityToken>`) untouched.
@@ -270,8 +289,20 @@ export function replaceHeaderBinarySecurityToken(
 ): string {
   assertSafeSoapXml(soapXml);
 
-  const headerRegex = /(<((?:[A-Za-z_][\w.-]*:)?)Header(?:\s[^>]*)?>)([\s\S]*?)(<\/\2Header>)/g;
-  const headerMatches = Array.from(soapXml.matchAll(headerRegex));
+  const soapNodes = orderedParser.parse(soapXml) as OrderedXmlNode[];
+  const envelopeMatch = findNodeDeep(
+    soapNodes,
+    (_node, tagName) => getLocalName(tagName) === "Envelope",
+  );
+  if (!envelopeMatch || !Array.isArray(envelopeMatch.node[envelopeMatch.tagName])) {
+    throw new BadRequestError("Invalid SOAP request: missing Envelope", "Malformed SOAP envelope");
+  }
+
+  const envelopeChildren = envelopeMatch.node[envelopeMatch.tagName] as OrderedXmlNode[];
+  const headerMatches = envelopeChildren.filter((child) => {
+    const tag = getNodeTagName(child);
+    return tag !== undefined && getLocalName(tag) === "Header";
+  });
   if (headerMatches.length !== 1) {
     throw new BadRequestError(
       `Expected exactly 1 SOAP Header element, found ${headerMatches.length}`,
@@ -279,13 +310,17 @@ export function replaceHeaderBinarySecurityToken(
     );
   }
 
-  const headerMatch = headerMatches[0];
-  const headerStart = headerMatch.index!;
-  const [fullHeader, openTag, , headerInner, closeTag] = headerMatch;
+  const headerNode = headerMatches[0];
+  const headerTag = getNodeTagName(headerNode)!;
+  const headerChildren = headerNode[headerTag];
+  if (!Array.isArray(headerChildren)) {
+    throw new BadRequestError("Malformed SOAP Header element", "Malformed SOAP header");
+  }
 
-  const bstRegex =
-    /<((?:[A-Za-z_][\w.-]*:)?)BinarySecurityToken(?:\s[^>]*)?>[\s\S]*?<\/\1BinarySecurityToken>/g;
-  const bstMatches = Array.from(headerInner.matchAll(bstRegex));
+  const bstMatches = findAllNodesDeep(
+    headerChildren as OrderedXmlNode[],
+    (_node, tagName) => getLocalName(tagName) === "BinarySecurityToken",
+  );
   if (bstMatches.length !== 1) {
     throw new BadRequestError(
       `Expected exactly 1 BinarySecurityToken in SOAP Header, found ${bstMatches.length}`,
@@ -295,21 +330,14 @@ export function replaceHeaderBinarySecurityToken(
   }
 
   const bstMatch = bstMatches[0];
-  const bstStart = bstMatch.index!;
-  const prefix = bstMatch[1] ?? "";
-  const replacement = `<${prefix}BinarySecurityToken ValueType="${escapeXml(newValueType)}" EncodingType="${escapeXml(newEncodingType)}">${escapeXml(newToken)}</${prefix}BinarySecurityToken>`;
-  const updatedHeaderInner =
-    headerInner.slice(0, bstStart) +
-    replacement +
-    headerInner.slice(bstStart + bstMatch[0].length);
+  bstMatch.node[":@"] = {
+    ...(bstMatch.node[":@"] ?? {}),
+    "@_ValueType": newValueType,
+    "@_EncodingType": newEncodingType,
+  };
+  bstMatch.node[bstMatch.tagName] = [{ "#text": newToken }];
 
-  return (
-    soapXml.slice(0, headerStart) +
-    openTag +
-    updatedHeaderInner +
-    closeTag +
-    soapXml.slice(headerStart + fullHeader.length)
-  );
+  return orderedBuilder.build(soapNodes);
 }
 
 export function buildDiscoveryResponseXml(opts: {

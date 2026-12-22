@@ -7,9 +7,7 @@ import {
   UpstreamError,
 } from "../errors";
 import {
-  deleteFleetHostByUuid,
   forwardSoapToFleet,
-  isFleetMdmConflictFault,
   mintFleetProgrammaticBinaryToken,
 } from "../fleet";
 import type { WorkerConfig } from "../types";
@@ -163,50 +161,13 @@ export async function handleEnrollment(
       fleetValueType,
     );
 
-    let fleetResp = await forwardSoapToFleet(
+    const fleetResp = await forwardSoapToFleet(
       `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
       updatedSoap,
       request.headers,
       fetcher,
     );
     let fleetRespBody = await fleetResp.text();
-
-    if (
-      config.tokenSwapMode === "orbit" &&
-      config.fleetApiToken &&
-      mintedHardwareUuid &&
-      isFleetMdmConflictFault(fleetRespBody)
-    ) {
-      const deleted = await deleteFleetHostByUuid(config, mintedHardwareUuid, fetcher);
-      if (deleted) {
-        console.log("Enrollment.svc deleted stale Fleet host and retrying enrollment", {
-          upn: proxyClaims.upn,
-          hardwareUuid: mintedHardwareUuid,
-        });
-        const reminted = await mintFleetProgrammaticBinaryToken(
-          config,
-          {
-            hwDevId: parsed.contextItems.HWDevID || "",
-            deviceId: parsed.contextItems.DeviceID || "",
-            deviceName: parsed.contextItems.DeviceName || "",
-            osVersion: parsed.contextItems.OSVersion || "",
-          },
-          fetcher,
-        );
-        const retriedSoap = replaceHeaderBinarySecurityToken(
-          rawBody,
-          reminted.binaryToken,
-          BINARY_SECURITY_DEVICE_ENROLL,
-        );
-        fleetResp = await forwardSoapToFleet(
-          `${config.fleetBaseUrl}/api/mdm/microsoft/enroll`,
-          retriedSoap,
-          request.headers,
-          fetcher,
-        );
-        fleetRespBody = await fleetResp.text();
-      }
-    }
 
     if (!fleetResp.ok || /<(?:\w+:)?fault\b/i.test(fleetRespBody)) {
       console.error("Fleet Enrollment.svc returned fault/error", {

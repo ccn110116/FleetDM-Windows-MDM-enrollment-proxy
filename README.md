@@ -12,8 +12,7 @@ A stateless **Cloudflare Worker proxy** implementing Microsoft's **MS-MDE2 / MS-
 - **Fleet Premium Passthrough (`entra_jwt` mode):** Optionally seals and forwards the verified Microsoft Entra ID JWT directly to Fleet.
 - **Async Device ID Mapping Webhook:** Sends `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` to an HTTPS endpoint in the background via `ctx.waitUntil`, with optional HMAC-SHA256 signing.
 - **Configurable MDM Display Name:** Customize the name shown in Windows Settings via `CUSTOM_MDM_DISPLAY_NAME` (or leave blank to skip rewriting `<wap-provisioningdoc>`).
-- **Hardened & Stateless:** PKCE + encrypted OIDC state, JWKS verification, strict allowlists (`ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`), CSP `frame-ancestors 'none'`, request size limits, and upstream timeouts.
-- **Auto-Cleanup on Re-Enrollment:** Optionally deletes stale `enrolled = 1` host records via `FLEET_API_TOKEN` and retries enrollment once.
+- **Hardened & Stateless:** PKCE + encrypted OIDC state, JWKS verification, strict HTTPS-only URLs & allowlists (`ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`), CSP `frame-ancestors 'none'`, request size limits, and upstream timeouts.
 
 ---
 
@@ -51,9 +50,6 @@ sequenceDiagram
     Note over W: Swap header token to DeviceEnrollmentUserToken (orbit_node_key)
     W->>F: POST /api/mdm/microsoft/enroll (15s timeout)
     F-->>W: WSTEP Response (<wap-provisioningdoc>)
-    opt Stale enrolled=1 conflict & FLEET_API_TOKEN set
-        W->>F: Delete stale host by hardware_uuid & retry enroll once
-    end
     opt CUSTOM_MDM_DISPLAY_NAME is non-empty
         Note over W: Rewrite display name in <wap-provisioningdoc>
     end
@@ -172,7 +168,6 @@ Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 1
 | `ENTRA_CLIENT_SECRET` | Microsoft Entra App Registration client secret | Yes (for confidential client) |
 | `PROXY_HMAC_SECRET` | Random secret (`>= 32` characters, e.g., `openssl rand -base64 32`) | Yes |
 | `FLEET_ENROLL_SECRET` | Fleet enroll secret (**Hosts > Add hosts > Enroll secret**) | Yes (`orbit` mode) |
-| `FLEET_API_TOKEN` | Fleet API token to auto-delete stale hosts on `enrolled = 1` conflict | No |
 | `DEVICE_MAPPING_WEBHOOK_SECRET` | Signs webhook POSTs with `X-Webhook-Timestamp` and HMAC-SHA256 `X-Webhook-Signature` | No |
 
 ---

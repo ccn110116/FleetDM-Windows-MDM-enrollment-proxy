@@ -259,6 +259,7 @@ async function fetchJwks(
   const jwksUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/discovery/v2.0/keys`;
   const resp = await fetcher(jwksUrl, {
     headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
   });
   if (!resp.ok) {
     throw new Error(`Failed to fetch Entra JWKS: HTTP ${resp.status}`);

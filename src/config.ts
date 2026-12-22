@@ -12,8 +12,8 @@ function normalizeBaseUrl(raw: string, name: string): string {
   } catch {
     throw new Error(`Invalid URL for ${name}`);
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported protocol for ${name}`);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`${name} must use https://`);
   }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(`Credentials are not allowed in ${name}`);
@@ -115,7 +115,6 @@ export function loadConfig(env: Env): WorkerConfig {
     entraClientSecret: env.ENTRA_CLIENT_SECRET?.trim() || undefined,
     proxyHmacSecret: env.PROXY_HMAC_SECRET,
     fleetEnrollSecret: env.FLEET_ENROLL_SECRET?.trim() || undefined,
-    fleetApiToken: env.FLEET_API_TOKEN?.trim() || undefined,
     allowedAppRu,
     allowedEmailDomains: parseCsv(env.ALLOWED_EMAIL_DOMAINS).map((d) => d.toLowerCase()),
     allowGuestUsers,

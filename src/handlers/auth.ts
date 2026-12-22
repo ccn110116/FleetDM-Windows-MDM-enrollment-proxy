@@ -179,11 +179,22 @@ export async function handleAuthCallback(
     form.set("client_secret", config.entraClientSecret);
   }
 
-  const tokenResp = await fetcher(tokenEndpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: form.toString(),
-  });
+  let tokenResp: Response;
+  try {
+    tokenResp = await fetcher(tokenEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    console.error("Entra token exchange request failed", err);
+    return htmlErrorResponse(
+      502,
+      "Sign-in failed",
+      "Failed to contact Microsoft Entra ID for token exchange.",
+    );
+  }
 
   if (!tokenResp.ok) {
     const detail = await tokenResp.text();

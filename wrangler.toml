@@ -36,5 +36,4 @@ CUSTOM_MDM_DISPLAY_NAME = "ccn110116"
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
 # - PROXY_HMAC_SECRET     (Random >= 32-byte secret for signing state & proxy tokens)
 # - FLEET_ENROLL_SECRET   (Fleet enroll secret, required when TOKEN_SWAP_MODE = "orbit")
-# - FLEET_API_TOKEN               (Optional Fleet API token to auto-clean stale hosts on re-enrollment conflict)
 # - DEVICE_MAPPING_WEBHOOK_SECRET (Optional secret to HMAC-SHA256 sign DEVICE_MAPPING_WEBHOOK_URL requests)

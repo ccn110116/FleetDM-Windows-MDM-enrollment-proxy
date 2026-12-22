@@ -8,7 +8,6 @@ export interface Env {
   ENTRA_CLIENT_SECRET?: string;
   PROXY_HMAC_SECRET: string;
   FLEET_ENROLL_SECRET?: string;
-  FLEET_API_TOKEN?: string;
   ALLOWED_APP_RU?: string;
   ALLOWED_EMAIL_DOMAINS?: string;
   ALLOW_GUEST_USERS?: string;
@@ -27,7 +26,6 @@ export interface WorkerConfig {
   entraClientSecret?: string;
   proxyHmacSecret: string;
   fleetEnrollSecret?: string;
-  fleetApiToken?: string;
   allowedAppRu: string[];
   allowedEmailDomains: string[];
   allowGuestUsers: boolean;
