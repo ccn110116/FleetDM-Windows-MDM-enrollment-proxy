@@ -68,3 +68,12 @@ Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_
   npm test
   npx wrangler deploy
   ```
+
+
+## Architecture
+  ### orbit Mode (Default — Fleet Free)
+  <img width="1220" height="1043" alt="image" src="https://github.com/user-attachments/assets/b1822455-793a-4abf-9f8f-9b8cc4bd709f" />
+
+  ### entra_jwt Mode (Fleet Premium)
+  <img width="1171" height="910" alt="image" src="https://github.com/user-attachments/assets/fa2c6938-2aea-4eed-ad11-d770957b63ea" />
+
