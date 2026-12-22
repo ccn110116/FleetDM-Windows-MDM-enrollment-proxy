@@ -1,28 +1,107 @@
-# Fleet Entra ID Free → Windows Settings MDM Proxy
+# FleetDM Windows Entra ID MDM Proxy
 
-Stateless **Cloudflare Worker** implementing Microsoft's **MS-MDE2 / MS-XCEP / MS-WSTEP** federated enrollment proxy so Windows 10/11 devices can enroll into **Fleet** (`mdm.ccn11.com`) directly via **Windows Settings > Accounts > Access work or school** using **Entra ID Free** OIDC.
+A stateless **Cloudflare Worker proxy** implementing Microsoft's **MS-MDE2 / MS-XCEP / MS-WSTEP** federated enrollment protocol so **Windows 10/11** devices can enroll directly into **FleetDM** via **Windows Settings > Accounts > Access work or school** using **Microsoft Entra ID Free OIDC**.
+
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ccn110116/FleetDM-Windows-MDM-enrollment-proxy)
 
 ---
 
-## Architecture & Fleet Codebase Findings
+## Key Features
 
-Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_mdm.go` and `server/fleet/microsoft_mdm.go`) reveals two critical protocol constraints accounted for in this Worker:
+- **Works with Fleet Free & Entra ID Free (`orbit` mode):** Enrolls Windows 10/11 devices via Fleet's `orbit` and `osquery` enroll endpoints using `FLEET_ENROLL_SECRET`—no Fleet Premium or Entra ID P1/P2 required.
+- **Fleet Premium Passthrough (`entra_jwt` mode):** Optionally seals and forwards the verified Microsoft Entra ID JWT directly to Fleet.
+- **Async Device ID Mapping Webhook:** Sends `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` to an HTTPS endpoint in the background via `ctx.waitUntil`, with optional HMAC-SHA256 signing.
+- **Configurable MDM Display Name:** Customize the name shown in Windows Settings via `CUSTOM_MDM_DISPLAY_NAME` (or leave blank to skip rewriting `<wap-provisioningdoc>`).
+- **Hardened & Stateless:** PKCE + encrypted OIDC state, JWKS verification, strict allowlists (`ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`), CSP `frame-ancestors 'none'`, request size limits, and upstream timeouts.
+- **Auto-Cleanup on Re-Enrollment:** Optionally deletes stale `enrolled = 1` host records via `FLEET_API_TOKEN` and retries enrollment once.
 
-1. **Both `Policy.svc` and `Enrollment.svc` validate `<wsse:BinarySecurityToken>`:**
-   - Fleet's `authBinarySecurityToken` only accepts two token types:
-     1. **Programmatic Device Token (`TOKEN_SWAP_MODE="orbit"`, default — works on Fleet Free):**
-        - `ValueType="http://schemas.microsoft.com/5.0.0.0/ConfigurationManager/Enrollment/DeviceEnrollmentUserToken"`
-        - Base64-encoded JSON: `{"type":1,"payload":{"orbit_node_key":"<key>"}}`
-        - Requires an existing **osquery-enrolled Windows host** in Fleet (`host.FleetPlatform() == "windows"` and `host.IsOsqueryEnrolled() == true`).
-        - Because Windows does **not** include `HWDevID` in `Policy.svc` (`GetPolicies`), the Worker validates the short-lived proxy token and returns Fleet's exact MS-XCEP `GetPoliciesResponse` XML directly from `Policy.svc`. Then at `Enrollment.svc`, the Worker extracts `HWDevID`/`DeviceID`/`DeviceName`/`OSVersion`, registers the host in Fleet via `POST /api/fleet/orbit/enroll` + `POST /api/v1/osquery/enroll` using `FLEET_ENROLL_SECRET`, swaps only the SOAP **Header** `<wsse:BinarySecurityToken>` (preserving the CSR inside `<s:Body>`), and forwards to `POST /api/mdm/microsoft/enroll`.
-     2. **Entra ID JWT Passthrough (`TOKEN_SWAP_MODE="entra_jwt"` — requires Fleet Premium):**
-        - `ValueType="urn:ietf:params:oauth:token-type:jwt"`
-        - Base64-encoded Entra JWT (`btoa(id_token)`).
-        - Requires `mdm.windows_entra_tenant_ids` and `mdm.windows_entra_client_ids` configured in Fleet (gated to Fleet Premium).
+---
 
-2. **Post-Enrollment Direct mTLS & 1-Year Certificate Renewal Caveat:**
-   - After `Enrollment.svc` returns Fleet's `<wap-provisioningdoc>`, Windows communicates directly with `https://mdm.ccn11.com/api/mdm/microsoft/management` over mTLS (the Worker is out of the loop).
-   - **Renewal Caveat:** ~1 year later, Windows hits `Policy.svc` and `Enrollment.svc` using mTLS client certs for certificate renewal. Because Cloudflare Workers terminate TLS at the edge and do not forward raw client certificates to Fleet, renewal requires either installing `fleetd` on the enrolled host or pointing renewal directly to Fleet.
+## Architecture Diagrams
+
+### 1. `orbit` Mode (Default — Fleet Free)
+
+```mermaid
+sequenceDiagram
+    actor User as Windows Settings
+    participant W as Cloudflare Worker
+    participant E as Microsoft Entra ID
+    participant F as Fleet MDM
+    participant WH as Mapping Webhook (Optional)
+
+    User->>W: POST /EnrollmentServer/Discovery.svc
+    W-->>User: DiscoverResponse (AuthPolicy=Federated)
+
+    User->>W: GET /auth?appru=...
+    W-->>User: 302 Redirect (OIDC + PKCE + encrypted state)
+    User->>E: Sign in
+    E-->>User: GET /auth/callback?code=...&state=...
+    W->>E: Exchange code for id_token + verify JWKS
+    W-->>User: Auto-POST HTML (wresult = HMAC proxy token, CSP frame-ancestors 'none')
+
+    User->>W: POST /EnrollmentServer/Policy.svc (proxy token)
+    Note over W: Verifies proxy token only (no HWDevID yet)
+    W-->>User: Static MS-XCEP GetPoliciesResponse XML
+
+    User->>W: POST /EnrollmentServer/Enrollment.svc (proxy token, HWDevID, DeviceID, CSR)
+    W->>F: POST /api/fleet/orbit/enroll (FLEET_ENROLL_SECRET)
+    F-->>W: orbit_node_key
+    W->>F: POST /api/v1/osquery/enroll (FLEET_ENROLL_SECRET)
+    F-->>W: node_key (host marked osquery-enrolled)
+    Note over W: Swap header token to DeviceEnrollmentUserToken (orbit_node_key)
+    W->>F: POST /api/mdm/microsoft/enroll (15s timeout)
+    F-->>W: WSTEP Response (<wap-provisioningdoc>)
+    opt Stale enrolled=1 conflict & FLEET_API_TOKEN set
+        W->>F: Delete stale host by hardware_uuid & retry enroll once
+    end
+    opt CUSTOM_MDM_DISPLAY_NAME is non-empty
+        Note over W: Rewrite display name in <wap-provisioningdoc>
+    end
+    W-->>User: Enrollment Response
+    opt DEVICE_MAPPING_WEBHOOK_URL set (HTTPS)
+        W-)WH: Async POST via ctx.waitUntil (10s timeout, optional HMAC signature)
+    end
+```
+
+### 2. `entra_jwt` Mode (Fleet Premium)
+
+```mermaid
+sequenceDiagram
+    actor User as Windows Settings
+    participant W as Cloudflare Worker
+    participant E as Microsoft Entra ID
+    participant F as Fleet MDM
+    participant WH as Mapping Webhook (Optional)
+
+    User->>W: POST /EnrollmentServer/Discovery.svc
+    W-->>User: DiscoverResponse (AuthPolicy=Federated)
+
+    User->>W: GET /auth?appru=...
+    W-->>User: 302 Redirect (OIDC + PKCE + encrypted state)
+    User->>E: Sign in
+    E-->>User: GET /auth/callback?code=...&state=...
+    W->>E: Exchange code for id_token + verify JWKS
+    Note over W: Seal Entra id_token (AES-GCM) inside proxy token
+    W-->>User: Auto-POST HTML (wresult = proxy token with enc_id_token, CSP frame-ancestors 'none')
+
+    User->>W: POST /EnrollmentServer/Policy.svc (proxy token)
+    Note over W: Unseal id_token & swap header to JWT token type
+    W->>F: POST /api/mdm/microsoft/policy (base64 Entra JWT, 15s timeout)
+    F-->>W: MS-XCEP GetPoliciesResponse XML
+    W-->>User: Policy Response
+
+    User->>W: POST /EnrollmentServer/Enrollment.svc (proxy token, DeviceID, CSR)
+    Note over W: Unseal id_token & swap header to JWT token type
+    W->>F: POST /api/mdm/microsoft/enroll (base64 Entra JWT, 15s timeout)
+    F-->>W: WSTEP Response (<wap-provisioningdoc>)
+    opt CUSTOM_MDM_DISPLAY_NAME is non-empty
+        Note over W: Rewrite display name in <wap-provisioningdoc>
+    end
+    W-->>User: Enrollment Response
+    opt DEVICE_MAPPING_WEBHOOK_URL set (HTTPS)
+        W-)WH: Async POST via ctx.waitUntil (10s timeout, optional HMAC signature)
+    end
+```
 
 ---
 
@@ -30,52 +109,81 @@ Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_
 
 | Route | Purpose |
 | :--- | :--- |
-| `GET /healthz` | Worker health & mode check |
+| `GET /healthz` | Worker health & status check |
 | `POST /EnrollmentServer/Discovery.svc` | MS-MDE2 `DiscoverResponse` (`AuthPolicy=Federated`) |
-| `GET /auth` | Validates `app_ru`/`appru` allowlist, packs HMAC-signed `state` + PKCE, redirects to Entra ID OIDC |
+| `GET /auth` | Validates `app_ru`/`appru` allowlist, packs encrypted HMAC-signed `state` + PKCE, redirects to Entra ID OIDC |
 | `GET /auth/callback` | Exchanges `code`, verifies `id_token` via Microsoft JWKS, returns auto-POST HTML form (`wresult`) |
 | `POST /EnrollmentServer/Policy.svc` | Verifies short-lived proxy token; returns MS-XCEP policy (`orbit` mode) or forwards swapped JWT (`entra_jwt` mode) |
-| `POST /EnrollmentServer/Enrollment.svc` | Verifies proxy token, swaps header `<wsse:BinarySecurityToken>`, forwards to Fleet `/api/mdm/microsoft/enroll` |
+| `POST /EnrollmentServer/Enrollment.svc` | Verifies proxy token, swaps header `<wsse:BinarySecurityToken>`, forwards to Fleet `/api/mdm/microsoft/enroll`, optionally fires async device mapping webhook |
 
 ---
 
-## Setup Instructions
+## Prerequisites
 
-### 1. Entra ID Free App Registration
+- A **Cloudflare** account with a domain managed by Cloudflare DNS
+- A **FleetDM** server (`https://mdm.example.com`)
+- A **Microsoft Entra ID** tenant (Free tier is sufficient)
+- **Node.js** 18+ (only required for local typechecking or CLI deployment)
+
+---
+
+## How to Install & Deploy the FleetDM Windows MDM Proxy
+
+### 1. Register an App in Microsoft Entra ID
 1. In **Microsoft Entra admin center** > **App registrations** > **New registration**:
    - Name: `Fleet Windows MDM Proxy`
    - Supported account types: `Accounts in this organizational directory only`
-   - Redirect URI (Web): `https://enterpriseenrollment.ccn11.com/auth/callback`
+   - Redirect URI (Web): `https://enterpriseenrollment.<your-domain>/auth/callback`
 2. Copy **Application (client) ID** (`ENTRA_CLIENT_ID`) and **Directory (tenant) ID** (`ENTRA_TENANT_ID`).
 3. Under **Certificates & secrets**, create a client secret (`ENTRA_CLIENT_SECRET`).
 4. Under **Token configuration** (optional), ensure `upn` / `email` is emitted (the Worker falls back `upn -> preferred_username -> email -> sub`).
 
-### 2. DNS & Cloudflare Worker Configuration
-1. Add DNS record in Cloudflare for `enterpriseenrollment.ccn11.com` (Proxied `CNAME` or `AAAA 100::` placeholder for the Worker route).
-2. Configure `wrangler.toml` variables (`FLEET_BASE_URL`, `PROXY_BASE_URL`, `ENTRA_TENANT_ID` as a tenant GUID, `ENTRA_CLIENT_ID`, `ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`, `ALLOW_GUEST_USERS`, `TOKEN_SWAP_MODE`, optional `DEVICE_MAPPING_WEBHOOK_URL` — must use `https://` — to POST `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` in the background via `ctx.waitUntil` after enrollment succeeds, and optional `CUSTOM_MDM_DISPLAY_NAME` to override the MDM display name shown in Windows Settings; leaving it blank or omitting it skips rewriting the display name).
-3. Set Secrets (in **Cloudflare Dashboard > Workers & Pages > Settings > Variables and Secrets**, or via `wrangler secret put`):
-   - `ENTRA_CLIENT_SECRET`
-   - `PROXY_HMAC_SECRET` (random >= 32-byte secret, e.g. `openssl rand -base64 32`)
-   - `FLEET_ENROLL_SECRET` (from Fleet UI: **Hosts > Add hosts > Enroll secret**)
-   - `FLEET_API_TOKEN` *(optional)* — Fleet API token (e.g. from an admin/maintainer API-only user). When set in `orbit` mode, if a device re-enrolls from Windows Settings and hits Fleet's `enrolled = 1` conflict, the Worker automatically deletes the stale host record and retries enrollment once.
+### 2. Configure DNS in Cloudflare
+Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 100::` placeholder or `CNAME`) matching the route in `wrangler.toml`.
 
-### 3. Deploying via Cloudflare Online (GitHub / Dashboard)
-- Connect this repository in **Cloudflare Dashboard > Workers & Pages > Create > Connect to Git** (build command: none / default Wrangler deploy; Cloudflare runs `npm install` + `wrangler deploy` automatically using `wrangler.toml`).
-- Or locally in WSL after installing devDependencies:
-  ```bash
-  npm install
-  npm run typecheck
-  npm test
-  npx wrangler deploy
-  ```
+### 3. Deploy to Cloudflare Workers
 
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ccn110116/FleetDM-Windows-MDM-enrollment-proxy)
 
-## Architecture
-  ### orbit Mode (Default — Fleet Free)
-  <img width="1230" height="1071" alt="image" src="https://github.com/user-attachments/assets/c716eb21-9627-484e-a94d-890ce19a5c35" />
+---
 
+## Configuration Reference
 
-  ### entra_jwt Mode (Fleet Premium)
-  <img width="1268" height="938" alt="image" src="https://github.com/user-attachments/assets/3b09a576-2659-40de-8876-b3b3456c66ac" />
+### Environment Variables (`wrangler.toml` `[vars]`)
 
+| Variable | Description | Required | Default |
+| :--- | :--- | :--- | :--- |
+| `FLEET_BASE_URL` | Base URL of your FleetDM instance | Yes | — |
+| `PROXY_BASE_URL` | Public base URL of this Worker proxy | Yes | — |
+| `ENTRA_TENANT_ID` | Microsoft Entra ID Directory (tenant) ID GUID | Yes | — |
+| `ENTRA_CLIENT_ID` | Microsoft Entra App Registration Application (client) ID GUID | Yes | — |
+| `ALLOWED_APP_RU` | Comma-separated allowlist for `/auth` callback target | No | `ms-app://windows.immersivecontrolpanel` |
+| `ALLOWED_EMAIL_DOMAINS` | Comma-separated allowlist of allowed UPN/email domains | No | All domains |
+| `ALLOW_GUEST_USERS` | Set to `"true"` to allow B2B guest (`#EXT#`) accounts | No | `"false"` |
+| `PROXY_TOKEN_TTL_SECONDS` | Short-lived proxy token TTL (`30`–`600` seconds) | No | `"120"` |
+| `TOKEN_SWAP_MODE` | `"orbit"` (Fleet Free) or `"entra_jwt"` (Fleet Premium) | No | `"orbit"` |
+| `CUSTOM_MDM_DISPLAY_NAME` | Custom display name written into `<wap-provisioningdoc>`; leave blank/unset to skip rewriting | No | Unset |
+| `DEVICE_MAPPING_WEBHOOK_URL` | Optional `https://` endpoint to receive async `POST` mapping `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` | No | Unset |
 
+### Secrets (`wrangler secret put` or Cloudflare Dashboard)
+
+| Secret | Description | Required |
+| :--- | :--- | :--- |
+| `ENTRA_CLIENT_SECRET` | Microsoft Entra App Registration client secret | Yes (for confidential client) |
+| `PROXY_HMAC_SECRET` | Random secret (`>= 32` characters, e.g., `openssl rand -base64 32`) | Yes |
+| `FLEET_ENROLL_SECRET` | Fleet enroll secret (**Hosts > Add hosts > Enroll secret**) | Yes (`orbit` mode) |
+| `FLEET_API_TOKEN` | Fleet API token to auto-delete stale hosts on `enrolled = 1` conflict | No |
+| `DEVICE_MAPPING_WEBHOOK_SECRET` | Signs webhook POSTs with `X-Webhook-Timestamp` and HMAC-SHA256 `X-Webhook-Signature` | No |
+
+---
+
+## Fleet Protocol Notes
+
+- **Post-Enrollment Direct mTLS:** After `Enrollment.svc` returns `<wap-provisioningdoc>`, Windows communicates directly with `<FLEET_BASE_URL>/api/mdm/microsoft/management` over mTLS (the Worker is out of the loop).
+- **1-Year Certificate Renewal Caveat:** Because Cloudflare Workers terminate TLS at the edge and do not forward raw client certificates to Fleet, renewal after ~1 year requires either installing `fleetd` on the enrolled host or routing renewal directly to Fleet.
+
+---
+
+## Warning
+AI may make mistake, audit it comprehensively before use.
+For laboratory use only, don't use in production!
