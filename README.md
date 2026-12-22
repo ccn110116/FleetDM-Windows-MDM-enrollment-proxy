@@ -52,7 +52,7 @@ Inspecting Fleet's actual Windows MDM implementation (`server/service/microsoft_
 
 ### 2. DNS & Cloudflare Worker Configuration
 1. Add DNS record in Cloudflare for `enterpriseenrollment.ccn11.com` (Proxied `CNAME` or `AAAA 100::` placeholder for the Worker route).
-2. Configure `wrangler.toml` variables (`FLEET_BASE_URL`, `PROXY_BASE_URL`, `ENTRA_TENANT_ID` as a tenant GUID, `ENTRA_CLIENT_ID`, `ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`, `ALLOW_GUEST_USERS`, `TOKEN_SWAP_MODE`).
+2. Configure `wrangler.toml` variables (`FLEET_BASE_URL`, `PROXY_BASE_URL`, `ENTRA_TENANT_ID` as a tenant GUID, `ENTRA_CLIENT_ID`, `ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`, `ALLOW_GUEST_USERS`, `TOKEN_SWAP_MODE`, optional `DEVICE_MAPPING_WEBHOOK_URL` — must use `https://` — to POST `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` in the background via `ctx.waitUntil` after enrollment succeeds, and optional `CUSTOM_MDM_DISPLAY_NAME` to override the MDM display name shown in Windows Settings; leaving it blank or omitting it skips rewriting the display name).
 3. Set Secrets (in **Cloudflare Dashboard > Workers & Pages > Settings > Variables and Secrets**, or via `wrangler secret put`):
    - `ENTRA_CLIENT_SECRET`
    - `PROXY_HMAC_SECRET` (random >= 32-byte secret, e.g. `openssl rand -base64 32`)
