@@ -22,7 +22,7 @@ ALLOWED_EMAIL_DOMAINS = "ccn11.com"
 # Set to "true" only if B2B guest (#EXT#) accounts should be permitted to enroll devices
 ALLOW_GUEST_USERS = "false"
 # Short-lived proxy token TTL in seconds (integer between 30 and 600)
-PROXY_TOKEN_TTL_SECONDS = "120"
+PROXY_TOKEN_TTL_SECONDS = "45"
 # Token swap mode for Fleet:
 # - "orbit" (default): Uses FLEET_ENROLL_SECRET via /api/fleet/orbit/enroll + /api/v1/osquery/enroll (works on Fleet Free)
 # - "entra_jwt": Passes the Entra ID token to Fleet (requires Fleet Premium with windows_entra_tenant_ids configured)
