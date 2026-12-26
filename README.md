@@ -107,7 +107,7 @@ sequenceDiagram
 | :--- | :--- |
 | `GET /healthz` | Worker health & status check |
 | `POST /EnrollmentServer/Discovery.svc` | MS-MDE2 `DiscoverResponse` (`AuthPolicy=Federated`) |
-| `GET /auth` | Validates `app_ru`/`appru` allowlist, packs encrypted HMAC-signed `state` + PKCE, redirects to Entra ID OIDC |
+| `GET /auth` | Validates `app_ru`/`appru` allowlist, packs HKDF + AES-256-GCM sealed `state` + PKCE, redirects to Entra ID OIDC |
 | `GET /auth/callback` | Exchanges `code`, verifies `id_token` via Microsoft JWKS, returns auto-POST HTML form (`wresult`) |
 | `POST /EnrollmentServer/Policy.svc` | Verifies short-lived proxy token; returns MS-XCEP policy (`orbit` mode) or forwards swapped JWT (`entra_jwt` mode) |
 | `POST /EnrollmentServer/Enrollment.svc` | Verifies proxy token, swaps header `<wsse:BinarySecurityToken>`, forwards to Fleet `/api/mdm/microsoft/enroll`, optionally fires async device mapping webhook |
@@ -168,7 +168,8 @@ Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 1
 | Secret | Description | Required |
 | :--- | :--- | :--- |
 | `ENTRA_CLIENT_SECRET` | Microsoft Entra App Registration client secret | Yes (for confidential client) |
-| `PROXY_HMAC_SECRET` | Random secret (`>= 32` characters, e.g., `openssl rand -base64 32`) | Yes |
+| `PROXY_HMAC_SECRET` | Active random master secret (`>= 32` characters, e.g., `openssl rand -base64 32`) used with HKDF-SHA256 + per-token random salt for state and proxy tokens | Yes |
+| `PROXY_HMAC_SECRET_PREVIOUS` | Optional previous master secret (`>= 32` characters) checked as a fallback during zero-downtime key rotation | No |
 | `FLEET_ENROLL_SECRET` | Fleet enroll secret (**Hosts > Add hosts > Enroll secret**) | Yes (`orbit` mode) |
 | `DEVICE_MAPPING_WEBHOOK_SECRET` | Signs webhook POSTs with `X-Webhook-Timestamp` and HMAC-SHA256 `X-Webhook-Signature` | No |
 | `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token Client Secret sent as `CF-Access-Client-Secret` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID`) | No |

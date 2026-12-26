@@ -11,6 +11,7 @@ export const SOAP_CONTENT_TYPE = "application/soap+xml; charset=utf-8";
 export const MAX_DISCOVERY_BODY_BYTES = 64 * 1024;
 export const MAX_POLICY_BODY_BYTES = 64 * 1024;
 export const MAX_ENROLLMENT_BODY_BYTES = 256 * 1024;
+const MAX_XML_DEPTH = 64;
 
 export const ENROLL_ENCODE_BASE64 =
   "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd#base64binary";
@@ -29,7 +30,7 @@ const soapParser = new XMLParser({
   isArray: (tagName) => tagName === "AuthPolicy" || tagName === "ContextItem",
 });
 
-const FORBIDDEN_XML_PATTERNS = [/<!doctype/i, /<!entity/i, /<!--/, /<!\[cdata\[/i];
+const FORBIDDEN_XML_PATTERNS = [/<!doctype/i, /<!entity/i, /<!--/, /<!\[cdata\[/i, /<\?(?!xml\s)/i];
 
 export async function readLimitedSoapBody(request: Request, maxBytes: number): Promise<string> {
   const contentLengthHeader = request.headers.get("Content-Length");
@@ -235,7 +236,7 @@ export function parseEnrollmentRequest(xmlBody: string): EnrollmentRequestData {
     throw new BadRequestError("Invalid Enrollment request: missing RequestSecurityToken element");
   }
 
-  const contextItems: Record<string, string> = {};
+  const contextItems: Record<string, string> = Object.create(null);
   const additionalContext = asRecord(rst.AdditionalContext);
   const rawItems = additionalContext?.ContextItem;
   const itemsList = Array.isArray(rawItems) ? rawItems : rawItems ? [rawItems] : [];
@@ -260,7 +261,11 @@ export function parseEnrollmentRequest(xmlBody: string): EnrollmentRequestData {
 function findAllNodesDeep(
   nodes: OrderedXmlNode[],
   predicate: (node: OrderedXmlNode, tagName: string) => boolean,
+  depth = 0,
 ): Array<{ node: OrderedXmlNode; tagName: string }> {
+  if (depth > MAX_XML_DEPTH) {
+    throw new BadRequestError("XML nesting exceeds maximum allowed depth", "Malformed SOAP request");
+  }
   const results: Array<{ node: OrderedXmlNode; tagName: string }> = [];
   for (const node of nodes) {
     const tagName = getNodeTagName(node);
@@ -270,7 +275,7 @@ function findAllNodesDeep(
     }
     const children = node[tagName];
     if (Array.isArray(children)) {
-      results.push(...findAllNodesDeep(children as OrderedXmlNode[], predicate));
+      results.push(...findAllNodesDeep(children as OrderedXmlNode[], predicate, depth + 1));
     }
   }
   return results;
@@ -290,15 +295,19 @@ export function replaceHeaderBinarySecurityToken(
   assertSafeSoapXml(soapXml);
 
   const soapNodes = orderedParser.parse(soapXml) as OrderedXmlNode[];
-  const envelopeMatch = findNodeDeep(
-    soapNodes,
-    (_node, tagName) => getLocalName(tagName) === "Envelope",
-  );
-  if (!envelopeMatch || !Array.isArray(envelopeMatch.node[envelopeMatch.tagName])) {
-    throw new BadRequestError("Invalid SOAP request: missing Envelope", "Malformed SOAP envelope");
+  const rootElements = soapNodes.filter((node) => getNodeTagName(node) !== undefined);
+  const envelopeNode = rootElements.length === 1 ? rootElements[0] : undefined;
+  const envelopeTag = envelopeNode ? getNodeTagName(envelopeNode) : undefined;
+  if (
+    !envelopeNode ||
+    !envelopeTag ||
+    getLocalName(envelopeTag) !== "Envelope" ||
+    !Array.isArray(envelopeNode[envelopeTag])
+  ) {
+    throw new BadRequestError("Invalid SOAP request: missing root Envelope", "Malformed SOAP envelope");
   }
 
-  const envelopeChildren = envelopeMatch.node[envelopeMatch.tagName] as OrderedXmlNode[];
+  const envelopeChildren = envelopeNode[envelopeTag] as OrderedXmlNode[];
   const headerMatches = envelopeChildren.filter((child) => {
     const tag = getNodeTagName(child);
     return tag !== undefined && getLocalName(tag) === "Header";
@@ -317,10 +326,30 @@ export function replaceHeaderBinarySecurityToken(
     throw new BadRequestError("Malformed SOAP Header element", "Malformed SOAP header");
   }
 
-  const bstMatches = findAllNodesDeep(
-    headerChildren as OrderedXmlNode[],
-    (_node, tagName) => getLocalName(tagName) === "BinarySecurityToken",
-  );
+  const securityMatches = (headerChildren as OrderedXmlNode[]).filter((child) => {
+    const tag = getNodeTagName(child);
+    return tag !== undefined && getLocalName(tag) === "Security";
+  });
+  if (securityMatches.length !== 1) {
+    throw new BadRequestError(
+      `Expected exactly 1 Security element in SOAP Header, found ${securityMatches.length}`,
+      "Invalid Security element in SOAP header",
+      "a:InvalidSecurity",
+    );
+  }
+  const securityNode = securityMatches[0];
+  const securityTag = getNodeTagName(securityNode)!;
+  const securityChildren = securityNode[securityTag];
+  if (!Array.isArray(securityChildren)) {
+    throw new BadRequestError("Malformed Security element in SOAP Header", "Malformed SOAP header");
+  }
+
+  const bstMatches = (securityChildren as OrderedXmlNode[])
+    .map((node) => ({ node, tagName: getNodeTagName(node) }))
+    .filter(
+      (entry): entry is { node: OrderedXmlNode; tagName: string } =>
+        entry.tagName !== undefined && getLocalName(entry.tagName) === "BinarySecurityToken",
+    );
   if (bstMatches.length !== 1) {
     throw new BadRequestError(
       `Expected exactly 1 BinarySecurityToken in SOAP Header, found ${bstMatches.length}`,
@@ -332,10 +361,10 @@ export function replaceHeaderBinarySecurityToken(
   const bstMatch = bstMatches[0];
   bstMatch.node[":@"] = {
     ...(bstMatch.node[":@"] ?? {}),
-    "@_ValueType": newValueType,
-    "@_EncodingType": newEncodingType,
+    "@_ValueType": escapeXml(newValueType),
+    "@_EncodingType": escapeXml(newEncodingType),
   };
-  bstMatch.node[bstMatch.tagName] = [{ "#text": newToken }];
+  bstMatch.node[bstMatch.tagName] = [{ "#text": escapeXml(newToken) }];
 
   return orderedBuilder.build(soapNodes);
 }
@@ -502,6 +531,7 @@ const orderedBuilder = new XMLBuilder({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
   suppressEmptyNode: false,
+  processEntities: false,
   format: false,
 });
 
@@ -522,7 +552,11 @@ function getLocalName(tagName: string): string {
 function findNodeDeep(
   nodes: OrderedXmlNode[],
   predicate: (node: OrderedXmlNode, tagName: string) => boolean,
+  depth = 0,
 ): { node: OrderedXmlNode; tagName: string } | null {
+  if (depth > MAX_XML_DEPTH) {
+    throw new BadRequestError("XML nesting exceeds maximum allowed depth", "Malformed SOAP request");
+  }
   for (const node of nodes) {
     const tagName = getNodeTagName(node);
     if (!tagName) continue;
@@ -531,7 +565,7 @@ function findNodeDeep(
     }
     const children = node[tagName];
     if (Array.isArray(children)) {
-      const found = findNodeDeep(children as OrderedXmlNode[], predicate);
+      const found = findNodeDeep(children as OrderedXmlNode[], predicate, depth + 1);
       if (found) return found;
     }
   }
@@ -597,7 +631,7 @@ export function rewriteProvisioningDocName(
       return soapXml;
     }
 
-    nameParm[":@"]["@_value"] = trimmedName;
+    nameParm[":@"]["@_value"] = escapeXml(trimmedName);
 
     const updatedDocXml = orderedBuilder.build(docNodes);
     textNode["#text"] = bytesToBase64(utf8Encoder.encode(updatedDocXml));

@@ -7,6 +7,7 @@ export interface Env {
   ENTRA_CLIENT_ID: string;
   ENTRA_CLIENT_SECRET?: string;
   PROXY_HMAC_SECRET: string;
+  PROXY_HMAC_SECRET_PREVIOUS?: string;
   FLEET_ENROLL_SECRET?: string;
   ALLOWED_APP_RU?: string;
   ALLOWED_EMAIL_DOMAINS?: string;
@@ -28,6 +29,7 @@ export interface WorkerConfig {
   entraClientId: string;
   entraClientSecret?: string;
   proxyHmacSecret: string;
+  proxyHmacSecretPrevious?: string;
   fleetEnrollSecret?: string;
   allowedAppRu: string[];
   allowedEmailDomains: string[];
@@ -48,6 +50,7 @@ export interface OidcStatePayload {
   login_hint?: string;
   nonce: string;
   code_verifier: string;
+  csrf_hash: string;
   iat: number;
   exp: number;
 }

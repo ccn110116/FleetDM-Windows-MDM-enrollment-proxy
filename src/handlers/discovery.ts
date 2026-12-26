@@ -26,7 +26,7 @@ export async function handleDiscovery(
   }
 
   if (request.method !== "POST") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, POST" } });
   }
 
   let messageId = "invalid_message_id";
@@ -61,7 +61,11 @@ export async function handleDiscovery(
     });
     return new Response(xml, {
       status: 200,
-      headers: { "Content-Type": SOAP_CONTENT_TYPE },
+      headers: {
+        "Content-Type": SOAP_CONTENT_TYPE,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
@@ -77,7 +81,14 @@ export async function handleDiscovery(
         subcode,
         reason,
       }),
-      { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      {
+        status: 200,
+        headers: {
+          "Content-Type": SOAP_CONTENT_TYPE,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
     );
   }
 }

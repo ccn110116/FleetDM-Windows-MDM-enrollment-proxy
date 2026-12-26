@@ -18,6 +18,9 @@ function normalizeBaseUrl(raw: string, name: string): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(`Credentials are not allowed in ${name}`);
   }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new Error(`Query strings and fragments are not allowed in ${name}`);
+  }
   return trimmed;
 }
 
@@ -34,6 +37,9 @@ function normalizeHttpsUrl(raw: string, name: string): string {
   }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(`Credentials are not allowed in ${name}`);
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new Error(`Query strings and fragments are not allowed in ${name}`);
   }
   return trimmed;
 }
@@ -68,8 +74,14 @@ export function loadConfig(env: Env): WorkerConfig {
   if (!GUID_REGEX.test(entraClientId)) {
     throw new Error("ENTRA_CLIENT_ID must be a valid client GUID");
   }
-  if (!env.PROXY_HMAC_SECRET || env.PROXY_HMAC_SECRET.length < 32) {
+  if (!env.PROXY_HMAC_SECRET || env.PROXY_HMAC_SECRET.trim().length < 32) {
     throw new Error("Missing or too-short secret: PROXY_HMAC_SECRET (must be >= 32 characters)");
+  }
+  const proxyHmacSecretPrevious = env.PROXY_HMAC_SECRET_PREVIOUS?.trim()
+    ? env.PROXY_HMAC_SECRET_PREVIOUS
+    : undefined;
+  if (proxyHmacSecretPrevious !== undefined && proxyHmacSecretPrevious.trim().length < 32) {
+    throw new Error("Too-short secret: PROXY_HMAC_SECRET_PREVIOUS (must be >= 32 characters)");
   }
 
   const modeRaw = (env.TOKEN_SWAP_MODE || "orbit").trim().toLowerCase();
@@ -95,9 +107,23 @@ export function loadConfig(env: Env): WorkerConfig {
     proxyTokenTtlSeconds = parsedTtl;
   }
 
-  const allowedAppRu = parseCsv(env.ALLOWED_APP_RU || DEFAULT_ALLOWED_APP_RU);
+  const allowedAppRu = parseCsv(env.ALLOWED_APP_RU ?? DEFAULT_ALLOWED_APP_RU);
   if (allowedAppRu.length === 0) {
     throw new Error("ALLOWED_APP_RU allowlist cannot be empty");
+  }
+  for (const entry of allowedAppRu) {
+    let parsedEntry: URL;
+    try {
+      parsedEntry = new URL(entry);
+    } catch {
+      throw new Error(`Invalid URL in ALLOWED_APP_RU: ${entry}`);
+    }
+    if (parsedEntry.username !== "" || parsedEntry.password !== "") {
+      throw new Error(`Credentials are not allowed in ALLOWED_APP_RU entry: ${entry}`);
+    }
+    if (parsedEntry.protocol !== "ms-app:" && parsedEntry.protocol !== "https:") {
+      throw new Error(`Unsupported scheme in ALLOWED_APP_RU entry: ${entry}`);
+    }
   }
 
   const allowGuestRaw = (env.ALLOW_GUEST_USERS || "false").trim().toLowerCase();
@@ -120,6 +146,11 @@ export function loadConfig(env: Env): WorkerConfig {
     );
   }
 
+  const deviceMappingWebhookSecret = env.DEVICE_MAPPING_WEBHOOK_SECRET?.trim() || undefined;
+  if (deviceMappingWebhookSecret !== undefined && deviceMappingWebhookSecret.length < 32) {
+    throw new Error("Too-short secret: DEVICE_MAPPING_WEBHOOK_SECRET (must be >= 32 characters)");
+  }
+
   return {
     fleetBaseUrl: normalizeBaseUrl(env.FLEET_BASE_URL, "FLEET_BASE_URL"),
     proxyBaseUrl: normalizeBaseUrl(env.PROXY_BASE_URL, "PROXY_BASE_URL"),
@@ -127,6 +158,7 @@ export function loadConfig(env: Env): WorkerConfig {
     entraClientId,
     entraClientSecret: env.ENTRA_CLIENT_SECRET?.trim() || undefined,
     proxyHmacSecret: env.PROXY_HMAC_SECRET,
+    proxyHmacSecretPrevious,
     fleetEnrollSecret: env.FLEET_ENROLL_SECRET?.trim() || undefined,
     allowedAppRu,
     allowedEmailDomains: parseCsv(env.ALLOWED_EMAIL_DOMAINS).map((d) => d.toLowerCase()),
@@ -134,7 +166,7 @@ export function loadConfig(env: Env): WorkerConfig {
     proxyTokenTtlSeconds,
     tokenSwapMode,
     deviceMappingWebhookUrl,
-    deviceMappingWebhookSecret: env.DEVICE_MAPPING_WEBHOOK_SECRET?.trim() || undefined,
+    deviceMappingWebhookSecret,
     deviceMappingWebhookCfAccessClientId,
     deviceMappingWebhookCfAccessClientSecret,
     deviceMappingWebhookBearerToken: env.DEVICE_MAPPING_WEBHOOK_BEARER_TOKEN?.trim() || undefined,
@@ -184,6 +216,16 @@ export function isAllowedAppRu(candidate: string, allowlist: string[]): boolean 
   }
 
   return false;
+}
+
+export function getProxySecrets(config: Pick<WorkerConfig, "proxyHmacSecret" | "proxyHmacSecretPrevious">): string[] {
+  if (
+    config.proxyHmacSecretPrevious &&
+    config.proxyHmacSecretPrevious !== config.proxyHmacSecret
+  ) {
+    return [config.proxyHmacSecret, config.proxyHmacSecretPrevious];
+  }
+  return [config.proxyHmacSecret];
 }
 
 export function isAllowedEmailDomain(emailOrUpn: string, allowedDomains: string[]): boolean {

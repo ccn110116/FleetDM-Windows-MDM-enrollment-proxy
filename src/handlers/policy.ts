@@ -1,4 +1,5 @@
-import { bytesToBase64, unsealString, verifyProxyTokenFromSoap } from "../crypto";
+import { getProxySecrets } from "../config";
+import { bytesToBase64, PURPOSE_ENTRA_ID_TOKEN, unsealString, verifyProxyTokenFromSoap } from "../crypto";
 import { AuthError, BadRequestError, PayloadTooLargeError, type SoapFaultSubcode, UpstreamError } from "../errors";
 import { forwardSoapToFleet } from "../fleet";
 import type { WorkerConfig } from "../types";
@@ -23,7 +24,7 @@ export async function handlePolicy(
   fetcher: typeof fetch = fetch,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST" } });
   }
 
   let messageId = "invalid_message_id";
@@ -41,16 +42,21 @@ export async function handlePolicy(
       );
     }
 
+    const proxySecrets = getProxySecrets(config);
     const proxyClaims = await verifyProxyTokenFromSoap(
       parsed.headerToken.content,
-      config.proxyHmacSecret,
+      proxySecrets,
     );
 
     if (config.tokenSwapMode === "entra_jwt") {
       if (!proxyClaims.enc_id_token) {
         throw new AuthError("Proxy token missing sealed Entra ID token", "Invalid authentication token");
       }
-      const idToken = await unsealString(proxyClaims.enc_id_token, config.proxyHmacSecret);
+      const idToken = await unsealString(
+        proxyClaims.enc_id_token,
+        proxySecrets,
+        PURPOSE_ENTRA_ID_TOKEN,
+      );
       const b64Jwt = bytesToBase64(encoder.encode(idToken));
       const updatedSoap = replaceHeaderBinarySecurityToken(
         rawBody,
@@ -70,7 +76,11 @@ export async function handlePolicy(
     const policyXml = buildGetPoliciesResponseXml(messageId);
     return new Response(policyXml, {
       status: 200,
-      headers: { "Content-Type": SOAP_CONTENT_TYPE },
+      headers: {
+        "Content-Type": SOAP_CONTENT_TYPE,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
@@ -93,7 +103,14 @@ export async function handlePolicy(
         subcode,
         reason,
       }),
-      { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      {
+        status: 200,
+        headers: {
+          "Content-Type": SOAP_CONTENT_TYPE,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
     );
   }
 }

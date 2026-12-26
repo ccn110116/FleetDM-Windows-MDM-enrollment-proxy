@@ -1,18 +1,39 @@
-import { isAllowedAppRu, isAllowedEmailDomain } from "../config";
+import { getProxySecrets, isAllowedAppRu, isAllowedEmailDomain } from "../config";
 import {
+  PURPOSE_ENTRA_ID_TOKEN,
+  PURPOSE_OIDC_STATE,
+  PURPOSE_PROXY_TOKEN,
   randomTokenString,
-  sealAndSignToken,
   sealString,
+  sealToken,
   sha256Base64,
   sha256Base64Url,
   signToken,
-  verifyAndUnsealToken,
+  unsealToken,
   verifyEntraIdToken,
 } from "../crypto";
 import type { OidcStatePayload, ProxyTokenPayload, WorkerConfig } from "../types";
 
 const STATE_TTL_SECONDS = 300;
 const AUTO_SUBMIT_SCRIPT = "document.forms[0].submit();";
+const OIDC_CSRF_COOKIE_NAME = "__Host-oidc_bind";
+
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      return part.slice(eqIdx + 1).trim();
+    }
+  }
+  return null;
+}
+
+function clearCsrfCookieHeader(): string {
+  return `${OIDC_CSRF_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -61,7 +82,7 @@ export async function handleAuthStart(
   config: WorkerConfig,
 ): Promise<Response> {
   if (request.method !== "GET") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET" } });
   }
 
   const url = new URL(request.url);
@@ -92,6 +113,8 @@ export async function handleAuthStart(
   const nonce = randomTokenString(24);
   const codeVerifier = randomTokenString(32);
   const codeChallenge = await sha256Base64Url(codeVerifier);
+  const csrfToken = randomTokenString(24);
+  const csrfHash = await sha256Base64Url(csrfToken);
 
   const statePayload: OidcStatePayload = {
     v: 1,
@@ -99,10 +122,11 @@ export async function handleAuthStart(
     login_hint: loginHint,
     nonce,
     code_verifier: codeVerifier,
+    csrf_hash: csrfHash,
     iat: nowSec,
     exp: nowSec + STATE_TTL_SECONDS,
   };
-  const encryptedState = await sealAndSignToken(statePayload, config.proxyHmacSecret);
+  const encryptedState = await sealToken(statePayload, config.proxyHmacSecret, PURPOSE_OIDC_STATE);
 
   const authorizeUrl = new URL(
     `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/authorize`,
@@ -120,7 +144,17 @@ export async function handleAuthStart(
     authorizeUrl.searchParams.set("login_hint", loginHint);
   }
 
-  return Response.redirect(authorizeUrl.toString(), 302);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: authorizeUrl.toString(),
+      "Cache-Control": "no-store",
+      Pragma: "no-cache",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "Set-Cookie": `${OIDC_CSRF_COOKIE_NAME}=${csrfToken}; Path=/; Max-Age=${STATE_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
+    },
+  });
 }
 
 export async function handleAuthCallback(
@@ -129,15 +163,15 @@ export async function handleAuthCallback(
   fetcher: typeof fetch = fetch,
 ): Promise<Response> {
   if (request.method !== "GET") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET" } });
   }
 
   const url = new URL(request.url);
   const oauthError = url.searchParams.get("error");
   if (oauthError) {
     console.error("Entra OIDC error callback", {
-      error: oauthError,
-      description: url.searchParams.get("error_description"),
+      error: oauthError.slice(0, 100),
+      description: url.searchParams.get("error_description")?.slice(0, 200),
     });
     return htmlErrorResponse(
       401,
@@ -154,7 +188,11 @@ export async function handleAuthCallback(
 
   let statePayload: OidcStatePayload;
   try {
-    statePayload = await verifyAndUnsealToken<OidcStatePayload>(stateParam, config.proxyHmacSecret);
+    statePayload = await unsealToken<OidcStatePayload>(
+      stateParam,
+      getProxySecrets(config),
+      PURPOSE_OIDC_STATE,
+    );
   } catch (err) {
     console.error("Invalid OIDC state in callback", err);
     return htmlErrorResponse(
@@ -166,6 +204,17 @@ export async function handleAuthCallback(
 
   if (!isAllowedAppRu(statePayload.app_ru, config.allowedAppRu)) {
     return htmlErrorResponse(400, "Invalid redirect target", "Disallowed callback target.");
+  }
+
+  const csrfCookie = parseCookieValue(request.headers.get("Cookie"), OIDC_CSRF_COOKIE_NAME);
+  if (!csrfCookie || (await sha256Base64Url(csrfCookie)) !== statePayload.csrf_hash) {
+    const resp = htmlErrorResponse(
+      400,
+      "Invalid login session",
+      "Your sign-in session could not be verified. Please restart enrollment from Windows Settings.",
+    );
+    resp.headers.set("Set-Cookie", clearCsrfCookieHeader());
+    return resp;
   }
 
   const tokenEndpoint = `https://login.microsoftonline.com/${encodeURIComponent(config.entraTenantId)}/oauth2/v2.0/token`;
@@ -185,6 +234,7 @@ export async function handleAuthCallback(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
+      redirect: "manual",
       signal: AbortSignal.timeout(10000),
     });
   } catch (err) {
@@ -193,6 +243,15 @@ export async function handleAuthCallback(
       502,
       "Sign-in failed",
       "Failed to contact Microsoft Entra ID for token exchange.",
+    );
+  }
+
+  if (tokenResp.status >= 300 && tokenResp.status < 400) {
+    console.error("Entra token exchange returned unexpected redirect", { status: tokenResp.status });
+    return htmlErrorResponse(
+      502,
+      "Sign-in failed",
+      "Unexpected redirect from Microsoft Entra ID during token exchange.",
     );
   }
 
@@ -209,15 +268,25 @@ export async function handleAuthCallback(
     );
   }
 
-  const tokenJson = (await tokenResp.json()) as {
+  let tokenJson: {
     id_token?: string;
     error?: string;
     error_description?: string;
   };
+  try {
+    tokenJson = (await tokenResp.json()) as typeof tokenJson;
+  } catch {
+    console.error("Entra token response was not valid JSON");
+    return htmlErrorResponse(
+      502,
+      "Sign-in failed",
+      "Identity provider returned an invalid token response.",
+    );
+  }
   if (!tokenJson.id_token) {
     console.error("Entra token response missing id_token", {
-      error: tokenJson.error,
-      description: tokenJson.error_description,
+      error: tokenJson.error?.slice(0, 100),
+      description: tokenJson.error_description?.slice(0, 200),
     });
     return htmlErrorResponse(
       502,
@@ -265,10 +334,14 @@ export async function handleAuthCallback(
   };
 
   if (config.tokenSwapMode === "entra_jwt") {
-    proxyPayload.enc_id_token = await sealString(tokenJson.id_token, config.proxyHmacSecret);
+    proxyPayload.enc_id_token = await sealString(
+      tokenJson.id_token,
+      config.proxyHmacSecret,
+      PURPOSE_ENTRA_ID_TOKEN,
+    );
   }
 
-  const proxyToken = await signToken(proxyPayload, config.proxyHmacSecret);
+  const proxyToken = await signToken(proxyPayload, config.proxyHmacSecret, PURPOSE_PROXY_TOKEN);
   const scriptHash = await sha256Base64(AUTO_SUBMIT_SCRIPT);
 
   const html = `<!DOCTYPE html>
@@ -297,6 +370,7 @@ export async function handleAuthCallback(
       Pragma: "no-cache",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      "Set-Cookie": clearCsrfCookieHeader(),
       "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; frame-ancestors 'none'`,
     },
   });

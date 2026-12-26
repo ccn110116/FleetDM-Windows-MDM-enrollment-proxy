@@ -1,4 +1,11 @@
-import { bytesToBase64, unsealString, verifyProxyTokenFromSoap } from "../crypto";
+import { getProxySecrets } from "../config";
+import {
+  bytesToBase64,
+  consumeJti,
+  PURPOSE_ENTRA_ID_TOKEN,
+  unsealString,
+  verifyProxyTokenFromSoap,
+} from "../crypto";
 import {
   AuthError,
   BadRequestError,
@@ -14,6 +21,7 @@ import type { WorkerConfig } from "../types";
 import {
   BINARY_SECURITY_AZURE_ENROLL,
   BINARY_SECURITY_DEVICE_ENROLL,
+  BINARY_SECURITY_PROVISION_DOC,
   buildSoapFaultXml,
   MAX_ENROLLMENT_BODY_BYTES,
   parseEnrollmentRequest,
@@ -27,8 +35,12 @@ const encoder = new TextEncoder();
 const ENROLL_FAULT_ACTION =
   "http://schemas.microsoft.com/windows/pki/2009/01/enrollment/RSTRC/wstep";
 
+function sanitizeWebhookField(raw: string, maxLen: number): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+}
+
 function normalizeWindowsDeviceId(raw: string): string {
-  return raw.trim().replace(/^\{|\}$/g, "").toLowerCase();
+  return sanitizeWebhookField(raw, 128).replace(/^\{|\}$/g, "").toLowerCase();
 }
 
 async function sendDeviceMappingWebhook(
@@ -86,8 +98,13 @@ async function sendDeviceMappingWebhook(
       method: "POST",
       headers,
       body,
+      redirect: "manual",
       signal: AbortSignal.timeout(10000),
     });
+    if (resp.status >= 300 && resp.status < 400) {
+      console.error("Device mapping webhook returned unexpected redirect", { status: resp.status });
+      return;
+    }
     if (!resp.ok) {
       const errText = await resp.text();
       console.error("Device mapping webhook failed", {
@@ -107,7 +124,7 @@ export async function handleEnrollment(
   ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST" } });
   }
 
   let messageId = "invalid_message_id";
@@ -125,10 +142,18 @@ export async function handleEnrollment(
       );
     }
 
+    const proxySecrets = getProxySecrets(config);
     const proxyClaims = await verifyProxyTokenFromSoap(
       parsed.headerToken.content,
-      config.proxyHmacSecret,
+      proxySecrets,
     );
+    if (!proxyClaims.jti || !consumeJti(proxyClaims.jti, proxyClaims.exp)) {
+      throw new AuthError(
+        "Replayed proxy token jti in Enrollment.svc",
+        "Authentication token has already been used",
+        "a:InvalidSecurity",
+      );
+    }
 
     let fleetBinaryToken: string;
     let fleetValueType: string;
@@ -138,7 +163,11 @@ export async function handleEnrollment(
       if (!proxyClaims.enc_id_token) {
         throw new AuthError("Proxy token missing sealed Entra ID token", "Invalid authentication token");
       }
-      const idToken = await unsealString(proxyClaims.enc_id_token, config.proxyHmacSecret);
+      const idToken = await unsealString(
+        proxyClaims.enc_id_token,
+        proxySecrets,
+        PURPOSE_ENTRA_ID_TOKEN,
+      );
       fleetBinaryToken = bytesToBase64(encoder.encode(idToken));
       fleetValueType = BINARY_SECURITY_AZURE_ENROLL;
       console.log("Enrollment.svc forwarding Entra JWT", {
@@ -184,26 +213,32 @@ export async function handleEnrollment(
     if (!fleetResp.ok || /<(?:\w+:)?fault\b/i.test(fleetRespBody)) {
       console.error("Fleet Enrollment.svc returned fault/error", {
         status: fleetResp.status,
-        body: fleetRespBody.slice(0, 1500),
+        body: fleetRespBody.slice(0, 500),
       });
     } else {
-      const webhookPromise = sendDeviceMappingWebhook(
-        config,
-        {
-          fleet_uuid: mintedHardwareUuid,
-          windows_device_id: normalizeWindowsDeviceId(parsed.contextItems.DeviceID || ""),
-          hw_dev_id: parsed.contextItems.HWDevID || "",
-          device_name: parsed.contextItems.DeviceName || "",
-          os_version: parsed.contextItems.OSVersion || "",
-          upn: proxyClaims.upn,
-          enrolled_at: new Date().toISOString(),
-        },
-        fetcher,
-      );
-      if (ctx) {
-        ctx.waitUntil(webhookPromise);
-      } else {
-        await webhookPromise;
+      const hasProvisionDoc =
+        fleetRespBody.includes(BINARY_SECURITY_PROVISION_DOC) ||
+        /<(?:\w+:)?wap-provisioningdoc\b/i.test(fleetRespBody);
+
+      if (hasProvisionDoc) {
+        const webhookPromise = sendDeviceMappingWebhook(
+          config,
+          {
+            fleet_uuid: mintedHardwareUuid,
+            windows_device_id: normalizeWindowsDeviceId(parsed.contextItems.DeviceID || ""),
+            hw_dev_id: sanitizeWebhookField(parsed.contextItems.HWDevID || "", 256),
+            device_name: sanitizeWebhookField(parsed.contextItems.DeviceName || "", 255),
+            os_version: sanitizeWebhookField(parsed.contextItems.OSVersion || "", 64),
+            upn: proxyClaims.upn,
+            enrolled_at: new Date().toISOString(),
+          },
+          fetcher,
+        );
+        if (ctx) {
+          ctx.waitUntil(webhookPromise);
+        } else {
+          await webhookPromise;
+        }
       }
 
       if (config.customMdmDisplayName) {
@@ -211,9 +246,12 @@ export async function handleEnrollment(
       }
     }
 
+    const respHeaders = new Headers(fleetResp.headers);
+    respHeaders.set("Cache-Control", "no-store");
+    respHeaders.set("X-Content-Type-Options", "nosniff");
     return new Response(fleetRespBody, {
       status: fleetResp.status,
-      headers: fleetResp.headers,
+      headers: respHeaders,
     });
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
@@ -236,7 +274,14 @@ export async function handleEnrollment(
         subcode,
         reason,
       }),
-      { status: 200, headers: { "Content-Type": SOAP_CONTENT_TYPE } },
+      {
+        status: 200,
+        headers: {
+          "Content-Type": SOAP_CONTENT_TYPE,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
     );
   }
 }

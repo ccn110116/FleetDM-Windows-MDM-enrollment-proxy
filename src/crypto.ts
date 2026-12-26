@@ -7,6 +7,31 @@ const decoder = new TextDecoder();
 const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLOCK_SKEW_SECONDS = 60;
 
+export const TOKEN_ENVELOPE_VERSION = "v2";
+const HKDF_SALT_BYTES = 16;
+const AES_IV_BYTES = 12;
+const AES_GCM_MIN_CIPHERTEXT_BYTES = 16;
+
+export const PURPOSE_OIDC_STATE = "oidc-state:v2";
+export const PURPOSE_ENTRA_ID_TOKEN = "entra-id-token:v2";
+export const PURPOSE_PROXY_TOKEN = "proxy-token:v2";
+
+export type SecretInput = string | readonly string[];
+
+function normalizeSecrets(input: SecretInput): string[] {
+  const raw = typeof input === "string" ? [input] : input;
+  const result: string[] = [];
+  for (const secret of raw) {
+    if (secret && !result.includes(secret)) {
+      result.push(secret);
+    }
+  }
+  if (result.length === 0) {
+    throw new Error("At least one signing/encryption secret is required");
+  }
+  return result;
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
   let binary = "";
@@ -31,7 +56,12 @@ export function toBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+const BASE64URL_REGEX = /^[A-Za-z0-9\-_]*$/;
+
 export function fromBase64Url(b64url: string): Uint8Array {
+  if (!BASE64URL_REGEX.test(b64url)) {
+    throw new Error("Invalid base64url characters");
+  }
   const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
   return base64ToBytes(padded);
 }
@@ -56,54 +86,115 @@ export async function sha256Base64(input: string): Promise<string> {
   return bytesToBase64(new Uint8Array(digest));
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  const keyMaterial = await crypto.subtle.digest("SHA-256", encoder.encode(`proxy-hmac:${secret}`));
+async function importHkdfMasterKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
-    keyMaterial,
-    { name: "HMAC", hash: "SHA-256" },
+    encoder.encode(secret),
+    { name: "HKDF" },
+    false,
+    ["deriveKey"],
+  );
+}
+
+async function deriveHmacKey(
+  secret: string,
+  salt: Uint8Array,
+  info: string,
+): Promise<CryptoKey> {
+  const masterKey = await importHkdfMasterKey(secret);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt,
+      info: encoder.encode(info),
+    },
+    masterKey,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
     false,
     ["sign", "verify"],
   );
 }
 
-async function importAesKey(secret: string): Promise<CryptoKey> {
-  const keyMaterial = await crypto.subtle.digest("SHA-256", encoder.encode(`entra-seal:${secret}`));
-  return crypto.subtle.importKey("raw", keyMaterial, { name: "AES-GCM" }, false, [
-    "encrypt",
-    "decrypt",
-  ]);
+async function deriveAesGcmKey(
+  secret: string,
+  salt: Uint8Array,
+  info: string,
+): Promise<CryptoKey> {
+  const masterKey = await importHkdfMasterKey(secret);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt,
+      info: encoder.encode(info),
+    },
+    masterKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
 }
 
-export async function signToken<T extends object>(payload: T, secret: string): Promise<string> {
+/**
+ * Signs a token using a per-token HKDF-SHA256 derived HMAC-SHA256 key.
+ * Format: `v2.<salt>.<payload>.<signature>`
+ * Both HKDF `info` and the signed input bind `purpose` for domain separation.
+ */
+export async function signToken<T extends object>(
+  payload: T,
+  secret: string,
+  purpose = PURPOSE_PROXY_TOKEN,
+): Promise<string> {
+  const salt = randomBytes(HKDF_SALT_BYTES);
+  const encodedSalt = toBase64Url(salt);
   const encodedPayload = toBase64Url(encoder.encode(JSON.stringify(payload)));
-  const signingInput = `v1.${encodedPayload}`;
-  const key = await importHmacKey(secret);
+  const signingInput = `${TOKEN_ENVELOPE_VERSION}.${purpose}.${encodedSalt}.${encodedPayload}`;
+  const key = await deriveHmacKey(secret, salt, purpose);
   const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(signingInput));
-  return `${signingInput}.${toBase64Url(new Uint8Array(signature))}`;
+  return `${TOKEN_ENVELOPE_VERSION}.${encodedSalt}.${encodedPayload}.${toBase64Url(new Uint8Array(signature))}`;
 }
 
+/**
+ * Verifies a `v2.<salt>.<payload>.<signature>` token against active (and optional previous) secrets.
+ * Format/encoding errors fail immediately; only signature verification failures fall back to previous secrets.
+ */
 export async function verifyToken<T extends { exp: number; iat?: number }>(
   token: string,
-  secret: string,
+  secrets: SecretInput,
+  purpose = PURPOSE_PROXY_TOKEN,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<T> {
   const parts = token.trim().split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") {
+  if (parts.length !== 4 || parts[0] !== TOKEN_ENVELOPE_VERSION) {
     throw new AuthError("Invalid signed token format", "Invalid authentication token");
   }
-  const [, encodedPayload, encodedSig] = parts;
-  const signingInput = `v1.${encodedPayload}`;
-  const key = await importHmacKey(secret);
+  const [, encodedSalt, encodedPayload, encodedSig] = parts;
 
+  let salt: Uint8Array;
   let sigBytes: Uint8Array;
   try {
+    salt = fromBase64Url(encodedSalt);
     sigBytes = fromBase64Url(encodedSig);
   } catch {
-    throw new AuthError("Malformed token signature encoding", "Invalid authentication token");
+    throw new AuthError("Malformed token encoding", "Invalid authentication token");
+  }
+  if (salt.length !== HKDF_SALT_BYTES || sigBytes.length === 0) {
+    throw new AuthError("Invalid token salt or signature length", "Invalid authentication token");
   }
 
-  const valid = await crypto.subtle.verify("HMAC", key, sigBytes, encoder.encode(signingInput));
+  const signingInput = encoder.encode(
+    `${TOKEN_ENVELOPE_VERSION}.${purpose}.${encodedSalt}.${encodedPayload}`,
+  );
+  const candidates = normalizeSecrets(secrets);
+  let valid = false;
+  for (const secret of candidates) {
+    const key = await deriveHmacKey(secret, salt, purpose);
+    if (await crypto.subtle.verify("HMAC", key, sigBytes, signingInput)) {
+      valid = true;
+      break;
+    }
+  }
   if (!valid) {
     throw new AuthError("Invalid token signature", "Invalid authentication token");
   }
@@ -125,33 +216,30 @@ export async function verifyToken<T extends { exp: number; iat?: number }>(
 }
 
 /**
- * Encrypts and authenticates a token payload (AES-256-GCM + outer HMAC) so sensitive
- * fields like PKCE `code_verifier` are never exposed in URL query parameters.
+ * Seals (encrypts + authenticates) a token payload with a single AES-256-GCM AEAD layer
+ * using a per-token HKDF-SHA256 derived key and purpose-bound AAD.
+ * Sensitive fields like PKCE `code_verifier` and timestamps are never exposed in plaintext.
  */
-export async function sealAndSignToken<T extends { exp: number; iat?: number }>(
+export async function sealToken<T extends { exp: number; iat?: number }>(
   payload: T,
   secret: string,
+  purpose = PURPOSE_OIDC_STATE,
 ): Promise<string> {
-  const sealed = await sealString(JSON.stringify(payload), secret);
-  return signToken({ v: 1, iat: payload.iat, exp: payload.exp, d: sealed }, secret);
+  return sealString(JSON.stringify(payload), secret, purpose);
 }
 
-export async function verifyAndUnsealToken<T extends { exp: number; iat?: number }>(
+/**
+ * Verifies and unseals a token payload against active (and optional previous) secrets.
+ */
+export async function unsealToken<T extends { exp: number; iat?: number }>(
   token: string,
-  secret: string,
+  secrets: SecretInput,
+  purpose = PURPOSE_OIDC_STATE,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<T> {
-  const outer = await verifyToken<{ v: number; iat?: number; exp: number; d?: string }>(
-    token,
-    secret,
-    nowSec,
-  );
-  if (outer.v !== 1 || typeof outer.d !== "string") {
-    throw new AuthError("Invalid sealed token envelope", "Invalid authentication state");
-  }
   let inner: T;
   try {
-    inner = JSON.parse(await unsealString(outer.d, secret)) as T;
+    inner = JSON.parse(await unsealString(token, secrets, purpose)) as T;
   } catch {
     throw new AuthError("Failed to decrypt sealed token payload", "Invalid authentication state");
   }
@@ -171,7 +259,7 @@ export async function verifyAndUnsealToken<T extends { exp: number; iat?: number
  */
 export async function verifyProxyTokenFromSoap(
   rawTokenText: string,
-  secret: string,
+  secrets: SecretInput,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<ProxyTokenPayload> {
   const trimmed = rawTokenText.trim();
@@ -184,7 +272,7 @@ export async function verifyProxyTokenFromSoap(
   }
 
   let candidate = trimmed;
-  if (!trimmed.startsWith("v1.")) {
+  if (!trimmed.startsWith(`${TOKEN_ENVELOPE_VERSION}.`)) {
     try {
       candidate = decoder.decode(base64ToBytes(trimmed)).trim();
     } catch {
@@ -196,34 +284,81 @@ export async function verifyProxyTokenFromSoap(
     }
   }
 
-  const payload = await verifyToken<ProxyTokenPayload>(candidate, secret, nowSec);
+  const payload = await verifyToken<ProxyTokenPayload>(
+    candidate,
+    secrets,
+    PURPOSE_PROXY_TOKEN,
+    nowSec,
+  );
   if (payload.v !== 1 || !payload.upn || !payload.sub) {
     throw new AuthError("Invalid proxy token claims", "Invalid authentication token");
   }
   return payload;
 }
 
-export async function sealString(plaintext: string, secret: string): Promise<string> {
-  const key = await importAesKey(secret);
-  const iv = randomBytes(12);
+/**
+ * Encrypts and authenticates a string using AES-256-GCM with a per-message HKDF-SHA256 key.
+ * Format: `v2.<salt>.<iv>.<ciphertext>`
+ * Both HKDF `info` and AES-GCM `additionalData` bind `purpose` and envelope version.
+ */
+export async function sealString(
+  plaintext: string,
+  secret: string,
+  purpose = PURPOSE_ENTRA_ID_TOKEN,
+): Promise<string> {
+  const salt = randomBytes(HKDF_SALT_BYTES);
+  const iv = randomBytes(AES_IV_BYTES);
+  const key = await deriveAesGcmKey(secret, salt, purpose);
+  const additionalData = encoder.encode(`${TOKEN_ENVELOPE_VERSION}:${purpose}`);
   const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    { name: "AES-GCM", iv, additionalData },
     key,
     encoder.encode(plaintext),
   );
-  return `${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+  return `${TOKEN_ENVELOPE_VERSION}.${toBase64Url(salt)}.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
 }
 
-export async function unsealString(sealed: string, secret: string): Promise<string> {
-  const parts = sealed.split(".");
-  if (parts.length !== 2) {
+/**
+ * Decrypts and authenticates a `v2.<salt>.<iv>.<ciphertext>` string against active
+ * (and optional previous) secrets.
+ */
+export async function unsealString(
+  sealed: string,
+  secrets: SecretInput,
+  purpose = PURPOSE_ENTRA_ID_TOKEN,
+): Promise<string> {
+  const parts = sealed.trim().split(".");
+  if (parts.length !== 4 || parts[0] !== TOKEN_ENVELOPE_VERSION) {
     throw new Error("Invalid sealed payload format");
   }
-  const iv = fromBase64Url(parts[0]);
-  const ciphertext = fromBase64Url(parts[1]);
-  const key = await importAesKey(secret);
-  const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-  return decoder.decode(plaintext);
+  const salt = fromBase64Url(parts[1]);
+  const iv = fromBase64Url(parts[2]);
+  const ciphertext = fromBase64Url(parts[3]);
+  if (
+    salt.length !== HKDF_SALT_BYTES ||
+    iv.length !== AES_IV_BYTES ||
+    ciphertext.length < AES_GCM_MIN_CIPHERTEXT_BYTES
+  ) {
+    throw new Error("Invalid sealed payload component lengths");
+  }
+
+  const additionalData = encoder.encode(`${TOKEN_ENVELOPE_VERSION}:${purpose}`);
+  const candidates = normalizeSecrets(secrets);
+  let lastError: unknown;
+  for (const secret of candidates) {
+    try {
+      const key = await deriveAesGcmKey(secret, salt, purpose);
+      const plaintext = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData },
+        key,
+        ciphertext,
+      );
+      return decoder.decode(plaintext);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Failed to decrypt sealed payload");
 }
 
 interface JwkKey extends JsonWebKey {
@@ -239,10 +374,48 @@ interface JwksCacheEntry {
 }
 
 const jwksCache = new Map<string, JwksCacheEntry>();
+const jwksLastForceRefresh = new Map<string, number>();
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
+const JWKS_REFRESH_COOLDOWN_MS = 60 * 1000;
 
 export function clearJwksCache(): void {
   jwksCache.clear();
+  jwksLastForceRefresh.clear();
+}
+
+const consumedJtis = new Map<string, number>();
+const MAX_CONSUMED_JTIS = 10_000;
+
+export function clearConsumedJtis(): void {
+  consumedJtis.clear();
+}
+
+/**
+ * Best-effort in-memory single-use JTI replay protection for the current Worker isolate.
+ * Returns `true` if the JTI was unused and is now marked consumed, or `false` if already seen.
+ * NOTE: Cloudflare Workers isolates are ephemeral and per-PoP; use a Durable Object for
+ * strict global single-use guarantees across all edge locations.
+ */
+export function consumeJti(
+  jti: string,
+  expSec: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (consumedJtis.size > MAX_CONSUMED_JTIS || consumedJtis.size % 128 === 0) {
+    for (const [k, exp] of consumedJtis) {
+      if (exp < nowSec) consumedJtis.delete(k);
+    }
+  }
+  const existing = consumedJtis.get(jti);
+  if (existing !== undefined && existing >= nowSec) {
+    return false;
+  }
+  if (consumedJtis.size >= MAX_CONSUMED_JTIS) {
+    const oldestKey = consumedJtis.keys().next().value;
+    if (oldestKey !== undefined) consumedJtis.delete(oldestKey);
+  }
+  consumedJtis.set(jti, expSec);
+  return true;
 }
 
 async function fetchJwks(
@@ -255,10 +428,18 @@ async function fetchJwks(
   if (!forceRefresh && cached && cached.expiresAt > now) {
     return cached.keys;
   }
+  if (forceRefresh && cached) {
+    const lastForced = jwksLastForceRefresh.get(tenantId) ?? 0;
+    if (now - lastForced < JWKS_REFRESH_COOLDOWN_MS) {
+      return cached.keys;
+    }
+    jwksLastForceRefresh.set(tenantId, now);
+  }
 
   const jwksUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/discovery/v2.0/keys`;
   const resp = await fetcher(jwksUrl, {
     headers: { Accept: "application/json" },
+    redirect: "manual",
     signal: AbortSignal.timeout(10000),
   });
   if (!resp.ok) {
@@ -377,6 +558,7 @@ export async function verifyEntraIdToken(
     oid?: string;
     nonce?: string;
     aud?: string | string[];
+    azp?: string;
     iss?: string;
     exp?: number;
     nbf?: number;
@@ -406,6 +588,9 @@ export async function verifyEntraIdToken(
   if (!audiences.includes(opts.clientId)) {
     throw new AuthError("Entra id_token audience mismatch");
   }
+  if ((audiences.length > 1 || rawClaims.azp !== undefined) && rawClaims.azp !== opts.clientId) {
+    throw new AuthError("Entra id_token authorized party (azp) mismatch");
+  }
 
   if (!rawClaims.nonce || rawClaims.nonce !== opts.expectedNonce) {
     throw new AuthError("Entra id_token nonce mismatch");
@@ -428,7 +613,12 @@ export async function verifyEntraIdToken(
     if (rawClaims.acct === 1) {
       throw new AuthError("Entra guest accounts are not permitted", "Guest accounts are not permitted");
     }
-    const guestCandidates = [rawClaims.upn, rawClaims.preferred_username, rawClaims.unique_name];
+    const guestCandidates = [
+      rawClaims.upn,
+      rawClaims.preferred_username,
+      rawClaims.email,
+      rawClaims.unique_name,
+    ];
     if (guestCandidates.some((v) => typeof v === "string" && v.toLowerCase().includes("#ext#"))) {
       throw new AuthError("Entra guest (#EXT#) accounts are not permitted", "Guest accounts are not permitted");
     }

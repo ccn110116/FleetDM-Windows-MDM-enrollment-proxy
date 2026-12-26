@@ -28,7 +28,7 @@ PROXY_TOKEN_TTL_SECONDS = "45"
 # - "entra_jwt": Passes the Entra ID token to Fleet (requires Fleet Premium with windows_entra_tenant_ids configured)
 TOKEN_SWAP_MODE = "orbit"
 # Optional HTTPS endpoint that receives POST JSON mapping Windows DeviceID to Fleet hardware_uuid after enrollment
-# DEVICE_MAPPING_WEBHOOK_URL = "https://fleet-plugin.ccn11.com/v1/devices"
+DEVICE_MAPPING_WEBHOOK_URL = "https://fleet-plugin.ccn11.com/v1/devices"
 # Optional custom MDM display name shown in Windows Settings (leave blank or omit to skip rewriteProvisioningDocName)
 CUSTOM_MDM_DISPLAY_NAME = "ccn110116"
 # Optional Cloudflare Access service token Client ID for webhook requests
@@ -36,7 +36,8 @@ DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID = "f9d43ad26f8c52a814528cdca1c71b77.a
 
 # Required secrets (set via `wrangler secret put` or Cloudflare Dashboard -> Variables and Secrets):
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
-# - PROXY_HMAC_SECRET     (Random >= 32-byte secret for signing state & proxy tokens)
+# - PROXY_HMAC_SECRET          (Active random >= 32-byte master secret for HKDF-derived token/state keys)
+# - PROXY_HMAC_SECRET_PREVIOUS (Optional previous >= 32-byte master secret for zero-downtime key rotation)
 # - FLEET_ENROLL_SECRET   (Fleet enroll secret, required when TOKEN_SWAP_MODE = "orbit")
 # - DEVICE_MAPPING_WEBHOOK_SECRET (Optional secret to HMAC-SHA256 sign DEVICE_MAPPING_WEBHOOK_URL requests)
 # - DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET (Optional Cloudflare Access service token Client Secret for webhook requests)

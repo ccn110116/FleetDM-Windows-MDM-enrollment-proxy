@@ -18,6 +18,10 @@ export interface FleetProgrammaticResult {
   hostname: string;
 }
 
+function sanitizeDeviceField(raw: string, maxLen: number): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+}
+
 /**
  * Registers or updates a Windows host via Fleet's Orbit + Osquery enrollment endpoints
  * using `FLEET_ENROLL_SECRET`, then encodes the resulting `orbit_node_key` into
@@ -41,7 +45,9 @@ export async function mintFleetProgrammaticBinaryToken(
   }
 
   const hardwareUuid = await deriveHardwareUuid(rawId);
-  const hostname = (device.deviceName || `win-${hardwareUuid.slice(0, 8)}`).slice(0, 255);
+  const hostname =
+    sanitizeDeviceField(device.deviceName || "", 255) || `win-${hardwareUuid.slice(0, 8)}`;
+  const osVersion = sanitizeDeviceField(device.osVersion || "", 64) || "10.0";
 
   let orbitResp: Response;
   try {
@@ -56,12 +62,17 @@ export async function mintFleetProgrammaticBinaryToken(
         platform: "windows",
         osquery_identifier: hardwareUuid,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
     throw new UpstreamError(
       `Fleet orbit enroll request failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+
+  if (orbitResp.status >= 300 && orbitResp.status < 400) {
+    throw new UpstreamError(`Fleet orbit enroll returned unexpected redirect (HTTP ${orbitResp.status})`);
   }
 
   if (!orbitResp.ok) {
@@ -71,11 +82,16 @@ export async function mintFleetProgrammaticBinaryToken(
     );
   }
 
-  const orbitData = (await orbitResp.json()) as {
+  let orbitData: {
     orbit_node_key?: string;
     error?: string;
     message?: string;
   };
+  try {
+    orbitData = (await orbitResp.json()) as typeof orbitData;
+  } catch {
+    throw new UpstreamError("Fleet orbit enroll returned invalid JSON");
+  }
   if (!orbitData.orbit_node_key) {
     throw new UpstreamError(
       `Fleet orbit enroll did not return orbit_node_key: ${orbitData.error || orbitData.message || "unknown error"}`,
@@ -96,7 +112,7 @@ export async function mintFleetProgrammaticBinaryToken(
           os_version: {
             name: "Microsoft Windows",
             platform: "windows",
-            version: device.osVersion || "10.0",
+            version: osVersion,
           },
           system_info: {
             uuid: hardwareUuid,
@@ -108,12 +124,17 @@ export async function mintFleetProgrammaticBinaryToken(
           },
         },
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
     throw new UpstreamError(
       `Fleet osquery enroll request failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+
+  if (osqueryResp.status >= 300 && osqueryResp.status < 400) {
+    throw new UpstreamError(`Fleet osquery enroll returned unexpected redirect (HTTP ${osqueryResp.status})`);
   }
 
   if (!osqueryResp.ok) {
@@ -123,11 +144,16 @@ export async function mintFleetProgrammaticBinaryToken(
     );
   }
 
-  const osqueryData = (await osqueryResp.json()) as {
+  let osqueryData: {
     node_key?: string;
     node_invalid?: boolean;
     error?: string;
   };
+  try {
+    osqueryData = (await osqueryResp.json()) as typeof osqueryData;
+  } catch {
+    throw new UpstreamError("Fleet osquery enroll returned invalid JSON");
+  }
   if (!osqueryData.node_key || osqueryData.node_invalid) {
     throw new UpstreamError(
       `Fleet osquery enroll rejected host: ${osqueryData.error || "node_invalid=true"}`,
@@ -169,6 +195,7 @@ export async function forwardSoapToFleet(
       method: "POST",
       headers: forwardHeaders,
       body: soapBody,
+      redirect: "manual",
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
@@ -177,11 +204,17 @@ export async function forwardSoapToFleet(
     );
   }
 
+  if (upstreamResp.status >= 300 && upstreamResp.status < 400) {
+    throw new UpstreamError(`Fleet SOAP endpoint returned unexpected redirect (HTTP ${upstreamResp.status})`);
+  }
+
   const respHeaders = new Headers();
   respHeaders.set(
     "Content-Type",
     upstreamResp.headers.get("Content-Type") || SOAP_CONTENT_TYPE,
   );
+  respHeaders.set("Cache-Control", "no-store");
+  respHeaders.set("X-Content-Type-Options", "nosniff");
 
   return new Response(upstreamResp.body, {
     status: upstreamResp.status,
