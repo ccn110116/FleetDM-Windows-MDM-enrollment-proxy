@@ -137,9 +137,7 @@ sequenceDiagram
 ### 2. Configure DNS in Cloudflare
 Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 100::` placeholder or `CNAME`) matching the route in `wrangler.toml`.
 
-### 3. Fork this repository
-
-### 4. Deploy to Cloudflare Workers
+### 3. Deploy to Cloudflare Workers
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ccn110116/FleetDM-Windows-MDM-enrollment-proxy)
 
