@@ -160,6 +160,8 @@ Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 1
 | `TOKEN_SWAP_MODE` | `"orbit"` (Fleet Free) or `"entra_jwt"` (Fleet Premium) | No | `"orbit"` |
 | `CUSTOM_MDM_DISPLAY_NAME` | Custom display name written into `<wap-provisioningdoc>`; leave blank/unset to skip rewriting | No | Unset |
 | `DEVICE_MAPPING_WEBHOOK_URL` | Optional `https://` endpoint to receive async `POST` mapping `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` | No | Unset |
+| `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID` | Cloudflare Access service token Client ID sent as `CF-Access-Client-Id` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET`) | No | Unset |
+
 
 ### Secrets (`wrangler secret put` or Cloudflare Dashboard)
 
@@ -169,7 +171,6 @@ Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 1
 | `PROXY_HMAC_SECRET` | Random secret (`>= 32` characters, e.g., `openssl rand -base64 32`) | Yes |
 | `FLEET_ENROLL_SECRET` | Fleet enroll secret (**Hosts > Add hosts > Enroll secret**) | Yes (`orbit` mode) |
 | `DEVICE_MAPPING_WEBHOOK_SECRET` | Signs webhook POSTs with `X-Webhook-Timestamp` and HMAC-SHA256 `X-Webhook-Signature` | No |
-| `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID` | Cloudflare Access service token Client ID sent as `CF-Access-Client-Id` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET`) | No |
 | `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token Client Secret sent as `CF-Access-Client-Secret` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID`) | No |
 | `DEVICE_MAPPING_WEBHOOK_BEARER_TOKEN` | Bearer token (raw token, without `Bearer ` prefix) sent as `Authorization: Bearer <token>` on webhook requests | No |
 
