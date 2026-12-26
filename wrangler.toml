@@ -32,7 +32,7 @@ TOKEN_SWAP_MODE = "orbit"
 # Optional custom MDM display name shown in Windows Settings (leave blank or omit to skip rewriteProvisioningDocName)
 CUSTOM_MDM_DISPLAY_NAME = "ccn110116"
 # Optional Cloudflare Access service token Client ID for webhook requests
-DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID = ""
+DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID = "f9d43ad26f8c52a814528cdca1c71b77.access"
 
 # Required secrets (set via `wrangler secret put` or Cloudflare Dashboard -> Variables and Secrets):
 # - ENTRA_CLIENT_SECRET   (Entra App Registration client secret)
