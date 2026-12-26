@@ -15,6 +15,9 @@ export interface Env {
   TOKEN_SWAP_MODE?: string;
   DEVICE_MAPPING_WEBHOOK_URL?: string;
   DEVICE_MAPPING_WEBHOOK_SECRET?: string;
+  DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID?: string;
+  DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET?: string;
+  DEVICE_MAPPING_WEBHOOK_BEARER_TOKEN?: string;
   CUSTOM_MDM_DISPLAY_NAME?: string;
 }
 
@@ -33,6 +36,9 @@ export interface WorkerConfig {
   tokenSwapMode: TokenSwapMode;
   deviceMappingWebhookUrl?: string;
   deviceMappingWebhookSecret?: string;
+  deviceMappingWebhookCfAccessClientId?: string;
+  deviceMappingWebhookCfAccessClientSecret?: string;
+  deviceMappingWebhookBearerToken?: string;
   customMdmDisplayName?: string;
 }
 

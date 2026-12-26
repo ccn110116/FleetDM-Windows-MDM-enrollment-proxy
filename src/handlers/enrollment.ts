@@ -52,6 +52,18 @@ async function sendDeviceMappingWebhook(
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
 
+    if (
+      config.deviceMappingWebhookCfAccessClientId &&
+      config.deviceMappingWebhookCfAccessClientSecret
+    ) {
+      headers["CF-Access-Client-Id"] = config.deviceMappingWebhookCfAccessClientId;
+      headers["CF-Access-Client-Secret"] = config.deviceMappingWebhookCfAccessClientSecret;
+    }
+
+    if (config.deviceMappingWebhookBearerToken) {
+      headers["Authorization"] = `Bearer ${config.deviceMappingWebhookBearerToken}`;
+    }
+
     if (config.deviceMappingWebhookSecret) {
       const timestamp = String(Math.floor(Date.now() / 1000));
       const key = await crypto.subtle.importKey(

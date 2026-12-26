@@ -10,7 +10,7 @@ A stateless **Cloudflare Worker proxy** implementing Microsoft's **MS-MDE2 / MS-
 
 - **Works with Fleet Free & Entra ID Free (`orbit` mode):** Enrolls Windows 10/11 devices via Fleet's `orbit` and `osquery` enroll endpoints using `FLEET_ENROLL_SECRET`—no Fleet Premium or Entra ID P1/P2 required.
 - **Fleet Premium Passthrough (`entra_jwt` mode):** Optionally seals and forwards the verified Microsoft Entra ID JWT directly to Fleet.
-- **Async Device ID Mapping Webhook:** Sends `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` to an HTTPS endpoint in the background via `ctx.waitUntil`, with optional HMAC-SHA256 signing.
+- **Async Device ID Mapping Webhook:** Sends `{ fleet_uuid, windows_device_id, hw_dev_id, device_name, os_version, upn, enrolled_at }` to an HTTPS endpoint in the background via `ctx.waitUntil`, with optional Cloudflare Access service token headers, Bearer token auth, and HMAC-SHA256 signing.
 - **Configurable MDM Display Name:** Customize the name shown in Windows Settings via `CUSTOM_MDM_DISPLAY_NAME` (or leave blank to skip rewriting `<wap-provisioningdoc>`).
 - **Hardened & Stateless:** PKCE + encrypted OIDC state, JWKS verification, strict HTTPS-only URLs & allowlists (`ALLOWED_APP_RU`, `ALLOWED_EMAIL_DOMAINS`), CSP `frame-ancestors 'none'`, request size limits, and upstream timeouts.
 
@@ -169,6 +169,9 @@ Add a proxied DNS record for `enterpriseenrollment.<your-domain>` (e.g., `AAAA 1
 | `PROXY_HMAC_SECRET` | Random secret (`>= 32` characters, e.g., `openssl rand -base64 32`) | Yes |
 | `FLEET_ENROLL_SECRET` | Fleet enroll secret (**Hosts > Add hosts > Enroll secret**) | Yes (`orbit` mode) |
 | `DEVICE_MAPPING_WEBHOOK_SECRET` | Signs webhook POSTs with `X-Webhook-Timestamp` and HMAC-SHA256 `X-Webhook-Signature` | No |
+| `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID` | Cloudflare Access service token Client ID sent as `CF-Access-Client-Id` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET`) | No |
+| `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token Client Secret sent as `CF-Access-Client-Secret` on webhook requests (must be paired with `DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID`) | No |
+| `DEVICE_MAPPING_WEBHOOK_BEARER_TOKEN` | Bearer token (raw token, without `Bearer ` prefix) sent as `Authorization: Bearer <token>` on webhook requests | No |
 
 ---
 

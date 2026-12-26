@@ -107,6 +107,19 @@ export function loadConfig(env: Env): WorkerConfig {
     ? normalizeHttpsUrl(env.DEVICE_MAPPING_WEBHOOK_URL, "DEVICE_MAPPING_WEBHOOK_URL")
     : undefined;
 
+  const deviceMappingWebhookCfAccessClientId =
+    env.DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID?.trim() || undefined;
+  const deviceMappingWebhookCfAccessClientSecret =
+    env.DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET?.trim() || undefined;
+  if (
+    Boolean(deviceMappingWebhookCfAccessClientId) !==
+    Boolean(deviceMappingWebhookCfAccessClientSecret)
+  ) {
+    throw new Error(
+      "DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_ID and DEVICE_MAPPING_WEBHOOK_CF_ACCESS_CLIENT_SECRET must both be set when using Cloudflare Access service token auth",
+    );
+  }
+
   return {
     fleetBaseUrl: normalizeBaseUrl(env.FLEET_BASE_URL, "FLEET_BASE_URL"),
     proxyBaseUrl: normalizeBaseUrl(env.PROXY_BASE_URL, "PROXY_BASE_URL"),
@@ -122,6 +135,9 @@ export function loadConfig(env: Env): WorkerConfig {
     tokenSwapMode,
     deviceMappingWebhookUrl,
     deviceMappingWebhookSecret: env.DEVICE_MAPPING_WEBHOOK_SECRET?.trim() || undefined,
+    deviceMappingWebhookCfAccessClientId,
+    deviceMappingWebhookCfAccessClientSecret,
+    deviceMappingWebhookBearerToken: env.DEVICE_MAPPING_WEBHOOK_BEARER_TOKEN?.trim() || undefined,
     customMdmDisplayName: env.CUSTOM_MDM_DISPLAY_NAME?.trim() || undefined,
   };
 }
